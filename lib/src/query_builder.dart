@@ -141,7 +141,7 @@ class GraphQLQueryBuilder {
     final definitions = <String>{};
 
     for (final definition in fragmentDefinitions) {
-      validateGraphQLName(definition.name, 'fragment definition name');
+      validateFragmentName(definition.name, 'fragment definition name');
 
       if (!definitions.add(definition.name)) {
         throw ArgumentError.value(
@@ -218,7 +218,7 @@ class _ParameterRegistry {
   }
 
   QueryParameter _merge(QueryParameter current, QueryParameter incoming) {
-    if (current.value != incoming.value) {
+    if (!_sameValue(current.value, incoming.value)) {
       throw ArgumentError.value(
         incoming.name,
         'parameters',
@@ -226,10 +226,11 @@ class _ParameterRegistry {
       );
     }
 
+    // `String!` and `String` with isRequired describe the same variable.
     final type = _mergeOptional(
       'type',
-      current.type,
-      incoming.type,
+      _nullableType(current.type),
+      _nullableType(incoming.type),
       incoming.name,
     );
     final defaultValue = _mergeOptional(
@@ -244,9 +245,33 @@ class _ParameterRegistry {
       current.value,
       argumentName: current.argumentName ?? incoming.argumentName,
       type: type,
-      isRequired: current.isRequired || incoming.isRequired,
+      isRequired: _isNonNull(current) || _isNonNull(incoming),
       defaultValue: defaultValue,
     );
+  }
+
+  bool _isNonNull(QueryParameter parameter) =>
+      parameter.isRequired || (parameter.type?.trim().endsWith('!') ?? false);
+
+  String? _nullableType(String? type) {
+    final trimmed = type?.trim();
+    return trimmed != null && trimmed.endsWith('!')
+        ? trimmed.substring(0, trimmed.length - 1)
+        : trimmed;
+  }
+
+  // Lists and maps have no value equality in Dart.
+  bool _sameValue(Object? a, Object? b) {
+    if (a is List && b is List) {
+      return a.length == b.length &&
+          a.indexed.every((item) => _sameValue(item.$2, b[item.$1]));
+    }
+    if (a is Map && b is Map) {
+      return a.length == b.length &&
+          a.keys
+              .every((key) => b.containsKey(key) && _sameValue(a[key], b[key]));
+    }
+    return a == b;
   }
 
   String? _mergeOptional(

@@ -3,6 +3,7 @@ import 'query_parameter.dart';
 
 /// Represents a selection inside a GraphQL operation.
 abstract class QueryFragment {
+  /// Lets subclasses be const.
   const QueryFragment();
 
   /// Returns the GraphQL selection string.
@@ -96,7 +97,7 @@ class FragmentSpread extends QueryFragment {
 
   @override
   String get fragment {
-    validateGraphQLName(name, 'fragment spread name');
+    validateFragmentName(name, 'fragment spread name');
     return '...$name';
   }
 }
@@ -180,7 +181,7 @@ class GraphQLFragmentDefinition {
 
   /// Returns the GraphQL fragment definition.
   String get definition {
-    validateGraphQLName(name, 'fragment definition name');
+    validateFragmentName(name, 'fragment definition name');
     validateGraphQLName(typeCondition, 'fragment type condition');
     _validateFields(fields);
 

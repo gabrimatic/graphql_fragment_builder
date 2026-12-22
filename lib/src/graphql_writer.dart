@@ -1,8 +1,17 @@
-void validateGraphQLName(String value, String label) {
-  final isValid = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*$').hasMatch(value);
+final _namePattern = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*$');
 
-  if (!isValid) {
+void validateGraphQLName(String value, String label) {
+  if (!_namePattern.hasMatch(value)) {
     throw ArgumentError.value(value, label, 'Must be a valid GraphQL name.');
+  }
+}
+
+/// Fragments have GraphQL names, except `on`, which starts a type condition.
+void validateFragmentName(String value, String label) {
+  validateGraphQLName(value, label);
+
+  if (value == 'on') {
+    throw ArgumentError.value(value, label, 'A fragment cannot be named "on".');
   }
 }
 

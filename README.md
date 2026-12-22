@@ -14,7 +14,7 @@ Add the package:
 
 ```yaml
 dependencies:
-  graphql_fragment_builder: ^1.2.1
+  graphql_fragment_builder: ^1.2.2
 ```
 
 Build a document:

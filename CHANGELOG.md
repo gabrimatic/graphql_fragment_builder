@@ -1,3 +1,9 @@
+## 1.2.2
+
+- Fixed using the same variable twice with an equal list or map as its value. It threw an `ArgumentError` because Dart compares lists and maps by identity.
+- Fixed using the same variable twice with the type written as `String!` in one place and as `String` with `isRequired: true` in the other. It threw an `ArgumentError`, although both mean the same.
+- A fragment named `on` now throws an `ArgumentError`. GraphQL reserves that name, so servers rejected the document.
+
 ## 1.2.1
 
 - Restored the minimum Dart SDK to 3.5.1. The 3.8.0 floor in 1.2.0 came from dev-only tooling, not the library, which still runs on Dart 3.5.1. Generated GraphQL output and the public API are unchanged.
