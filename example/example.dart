@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:graphql_fragment_builder/graphql_fragment_builder.dart';
 
 const bookFields = GraphQLFragmentDefinition(
@@ -7,7 +9,8 @@ const bookFields = GraphQLFragmentDefinition(
 );
 
 void main() {
-  const query = GraphQLQueryBuilder(
+  // One root field, with values sent as variables.
+  const booksByAuthor = GraphQLQueryBuilder(
     name: 'booksByAuthor',
     operationName: 'BooksByAuthor',
     parameters: [
@@ -20,7 +23,7 @@ void main() {
       QueryParameter('bookLimit', 5, argumentName: 'limit', type: 'Int'),
     ],
     fragments: [
-      FragmentSpread('BookFields'),
+      FragmentSpread.of(bookFields),
       QuerySelection(
         name: 'reviews',
         parameters: [
@@ -29,11 +32,45 @@ void main() {
         fields: ['rating', 'body'],
       ),
     ],
-    fragmentDefinitions: [bookFields],
   );
 
   print('Document:');
-  print(query.buildDocument());
+  print(booksByAuthor.buildDocument());
   print('\nVariables:');
-  print('${query.variables}');
+  print('${booksByAuthor.variables}');
+
+  // Several root fields, a literal filter and an optional part.
+  final home = GraphQLOperation(
+    name: 'Home',
+    selections: [
+      const QuerySelection(name: 'viewer', fields: ['name']),
+      QuerySelection(
+        name: 'books',
+        alias: 'newBooks',
+        parameters: [
+          QueryParameter.literal('filter', {
+            'genre': const GraphQLEnum('FICTION'),
+            'publishedAfter': QueryParameter(
+              'since',
+              DateTime.utc(2026),
+              type: 'DateTime',
+            ),
+          }),
+        ],
+        fragments: const [
+          FragmentSpread.of(bookFields),
+          QuerySelection(
+            name: 'reviews',
+            directives: [GraphQLDirective.include('withReviews', false)],
+            fields: ['rating'],
+          ),
+        ],
+      ),
+    ],
+  );
+
+  print('\nRequest body:');
+  print(const JsonEncoder.withIndent('  ').convert(home));
+  print('\nCompact document:');
+  print(home.buildCompactDocument());
 }

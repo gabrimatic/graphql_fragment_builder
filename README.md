@@ -4,7 +4,9 @@
 [![pub package](https://img.shields.io/pub/v/graphql_fragment_builder.svg)](https://pub.dev/packages/graphql_fragment_builder)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-GraphQL Fragment Builder is a small Dart package for building GraphQL selection sets, variables, fragments, and operation documents without assembling strings by hand. It keeps the query shape close to Dart code, while still producing plain GraphQL strings and variable maps for any client.
+GraphQL Fragment Builder is a small Dart package for building GraphQL documents without assembling strings by hand. You describe the query with Dart objects, and it gives you the document, the variables, and the request body for any HTTP client.
+
+It has no dependencies, needs no schema and no code generation, and checks the document before you send it.
 
 ## Quick Start
 
@@ -14,13 +16,16 @@ Add the package:
 
 ```yaml
 dependencies:
-  graphql_fragment_builder: ^1.2.2
+  graphql_fragment_builder: ^1.3.0
 ```
 
-Build a document:
+Describe a query and send it:
 
 ```dart
+import 'dart:convert';
+
 import 'package:graphql_fragment_builder/graphql_fragment_builder.dart';
+import 'package:http/http.dart' as http;
 
 const bookFields = GraphQLFragmentDefinition(
   name: 'BookFields',
@@ -28,15 +33,15 @@ const bookFields = GraphQLFragmentDefinition(
   fields: ['id', 'title', 'publicationYear'],
 );
 
-final query = GraphQLQueryBuilder(
+const query = GraphQLQueryBuilder(
   name: 'booksByAuthor',
   operationName: 'BooksByAuthor',
-  parameters: const [
+  parameters: [
     QueryParameter('authorName', 'Jane Austen', type: 'String', isRequired: true),
     QueryParameter('bookLimit', 5, argumentName: 'limit', type: 'Int'),
   ],
-  fragments: const [
-    FragmentSpread('BookFields'),
+  fragments: [
+    FragmentSpread.of(bookFields),
     QuerySelection(
       name: 'reviews',
       parameters: [
@@ -45,14 +50,16 @@ final query = GraphQLQueryBuilder(
       fields: ['rating', 'body'],
     ),
   ],
-  fragmentDefinitions: const [bookFields],
 );
 
-print(query.buildDocument());
-print(query.variables);
+final response = await http.post(
+  Uri.parse('https://example.com/graphql'),
+  headers: {'Content-Type': 'application/json'},
+  body: jsonEncode(query),
+);
 ```
 
-Output:
+`query.buildDocument()` is this document:
 
 ```graphql
 query BooksByAuthor($authorName: String!, $bookLimit: Int, $reviewLimit: Int) {
@@ -72,51 +79,94 @@ fragment BookFields on Book {
 }
 ```
 
+`query.variables` is this map:
+
 ```dart
 {authorName: Jane Austen, bookLimit: 5, reviewLimit: 3}
 ```
 
 ## What It Builds
 
-| Method | Output | Use it when |
+`GraphQLQueryBuilder` describes an operation with one root field. `GraphQLOperation` describes one with as many as you need. Both have the same output:
+
+| Member | Output | Use it when |
 | --- | --- | --- |
-| `buildQuery()` | A root field selection | Your GraphQL client wraps the operation for you |
-| `buildDocument()` | A full `query`, `mutation`, or `subscription` document | You send the document string yourself |
-| `variables` | A merged variable map from the whole selection tree | Your client sends variables separately |
+| `toJson()` | The request body, called by `jsonEncode` | You send the request with an HTTP client |
+| `buildDocument()` | A full `query`, `mutation`, or `subscription` document | Your GraphQL client takes a document |
+| `buildCompactDocument()` | The same document without extra whitespace | You send it in a URL or store it |
+| `variables` | The values as you gave them | Your GraphQL client takes them separately |
+| `buildQuery()` | One root field selection, on `GraphQLQueryBuilder` only | Your client writes the operation around it |
 
-## Variables And Arguments
+## Operations
 
-`QueryParameter.name` is the GraphQL variable name. By default it is also the schema argument name.
-
-Use `argumentName` when the schema argument and local variable should differ:
+Use `GraphQLOperation` for several root fields, a root alias, or a directive on the operation:
 
 ```dart
-QueryParameter('reviewLimit', 3, argumentName: 'limit', type: 'Int')
+final home = GraphQLOperation(
+  name: 'Home',
+  selections: [
+    const QuerySelection(name: 'viewer', fields: ['name']),
+    QuerySelection(
+      name: 'books',
+      alias: 'newBooks',
+      parameters: [QueryParameter('count', count, argumentName: 'first', type: 'Int')],
+      fields: const ['id', 'title'],
+    ),
+  ],
+);
 ```
 
-That emits:
+Set the type for mutations and subscriptions: `type` on `GraphQLOperation`, `operationType` on `GraphQLQueryBuilder`.
+
+```dart
+final mutation = GraphQLQueryBuilder(
+  name: 'updateBook',
+  operationType: GraphQLOperationType.mutation,
+  operationName: 'UpdateBook',
+  parameters: [
+    const QueryParameter('id', 'book-1', type: 'ID', isRequired: true),
+    // Left out completely when there is no new title.
+    if (newTitle != null) QueryParameter('title', newTitle, type: 'String'),
+  ],
+  fragments: const [
+    QuerySelection(name: 'book', fields: ['id', 'title']),
+  ],
+);
+```
+
+## Arguments
+
+An argument is a variable or a literal.
+
+**Variables** keep the document the same while the values change. `name` is the variable name and, by default, the argument name. Use `argumentName` when they differ:
+
+```dart
+QueryParameter('reviewLimit', 3, argumentName: 'limit', type: 'Int') // limit: $reviewLimit
+```
+
+A full document needs the `type` of every variable. You can use one variable in several places, as long as value and type are the same everywhere.
+
+**Literals** are written into the document. Text is escaped, a map is an input object, and a variable can stand anywhere inside:
+
+```dart
+QueryParameter.literal('where', {
+  'status': const GraphQLEnum('ACTIVE'),
+  'tags': ['new', 'dart'],
+  'authorId': QueryParameter('authorId', authorId, type: 'ID'),
+})
+```
 
 ```graphql
-limit: $reviewLimit
+where: {status: ACTIVE, tags: ["new", "dart"], authorId: $authorId}
 ```
 
-Variables are collected from the root field, nested selections, inline fragments, and named fragment definitions. Duplicate variable names are allowed only when they resolve to the same value and compatible metadata; conflicting duplicates throw `ArgumentError`.
+Literals and `toJson()` accept null, `bool`, numbers, `String`, `DateTime` (sent as ISO 8601 in UTC), Dart enum values (sent by name), `GraphQLEnum`, lists, sets, maps, and objects with a `toJson()`. `variables` leaves your values untouched, for clients that do their own conversion or file uploads.
+
+`defaultValue` is GraphQL source, so text needs its own quotes: `defaultValue: '"dart"'`. A server uses it only when the variable is not sent. This package always sends the value, also when it is null.
 
 ## Selection Sets
 
-Use `SimpleQueryFragment` when you only need a named object and scalar fields:
-
-```dart
-class BookDetailsFragment extends QueryFragment with SimpleQueryFragment {
-  @override
-  String get objectName => 'book';
-
-  @override
-  List<String> get fields => ['id', 'title', 'publishedAt'];
-}
-```
-
-Use `QuerySelection` when a field needs arguments, an alias, or nested selections:
+Use `QuerySelection` when a field needs arguments, an alias, directives, or nested selections:
 
 ```dart
 const QuerySelection(
@@ -135,54 +185,60 @@ const InlineFragment(
 );
 ```
 
-Use `GraphQLFragmentDefinition` and `FragmentSpread` for reusable named fragments:
+Use `GraphQLFragmentDefinition` for fields you select in several places. `FragmentSpread.of(bookFields)` spreads it and brings the definition into the document, also from inside other fragments.
+
+You can still spread by name with `FragmentSpread('BookFields')` and list the definitions in `fragmentDefinitions`. The document gets only those it uses, so one shared list works for every operation.
+
+## Directives
+
+`include` and `skip` take a variable name and its value. The document stays the same for both values:
 
 ```dart
-const bookFields = GraphQLFragmentDefinition(
-  name: 'BookFields',
-  typeCondition: 'Book',
-  fields: ['id', 'title'],
-);
-
-const spread = FragmentSpread('BookFields');
+QuerySelection(
+  name: 'reviews',
+  directives: [GraphQLDirective.include('withReviews', showReviews)],
+  fields: const ['rating'],
+)
 ```
 
-## Operations
+```graphql
+reviews @include(if: $withReviews) {
+  rating
+}
+```
 
-Default behavior: `GraphQLQueryBuilder` creates a `query`.
+Use `InlineFragment.untyped` to put several fields under one directive, and `GraphQLDirective('name', arguments: [...])` for the directives of your server or client. Fields, fragment spreads, inline fragments, and `GraphQLOperation` take directives.
 
-Set `operationType` for mutations or subscriptions:
+## Your Own Fragments
+
+Mix in `SimpleQueryFragment` when you only need a named object and scalar fields:
 
 ```dart
-final mutation = GraphQLQueryBuilder(
-  name: 'updateBookTitle',
-  operationType: GraphQLOperationType.mutation,
-  operationName: 'UpdateBookTitle',
-  parameters: const [
-    QueryParameter('id', 'book-1', type: 'ID', isRequired: true),
-    QueryParameter('title', 'Persuasion', type: 'String'),
-  ],
-  fragments: const [
-    QuerySelection(name: 'book', fields: ['id', 'title']),
-  ],
-);
+class BookDetailsFragment extends QueryFragment with SimpleQueryFragment {
+  @override
+  String get objectName => 'book';
+
+  @override
+  List<String> get fields => ['id', 'title', 'publishedAt'];
+}
 ```
 
-`QueryParameter.type` is required for `buildDocument()`, because GraphQL operation documents need variable definitions. `buildQuery()` can still use parameters without types for clients that only need the root field selection.
+Or extend `QueryFragment` and return the GraphQL source yourself. List its variables in `referencedParameters`.
 
 ## Validation
 
-The builder validates GraphQL-facing names and variable types before emitting output:
+The document is read back and checked before you get it. It fails early for everything that a server refuses and that is visible without the schema:
 
-- Operation names
-- Root field names
-- Argument and variable names
-- Selection names and aliases
-- Scalar field names
-- GraphQL variable types such as `String`, `ID!`, and `[String!]!`
-- Named fragment definitions and spreads
+- Names, types, and default values that are not valid GraphQL, and default values that do not fit `Int`, `Float`, `String`, `Boolean`, or `ID`
+- Fragments that are missing, contain themselves, or share a name with a different one
+- Arguments given twice, and different fields or arguments under one response name
+- Variables without a type, with conflicting values, or without a definition
+- Subscriptions with more than one root field
+- Broken syntax in your own fragments
 
-Invalid names and conflicting variables throw `ArgumentError`. Missing parameter types in `buildDocument()` throw `StateError`.
+These throw an `ArgumentError` that names the problem. A variable without a type throws a `StateError`. `toJson()` also throws an `ArgumentError` for values that JSON cannot carry and for a required variable that is null.
+
+Whether a field or type exists, and conflicts that depend on the type of a field, are for the server to say.
 
 ## Development
 

@@ -1,7 +1,12 @@
+import 'graphql_directive.dart';
+import 'graphql_parser.dart';
 import 'graphql_writer.dart';
 import 'query_parameter.dart';
 
 /// Represents a selection inside a GraphQL operation.
+///
+/// Extend it to write a selection of your own. [fragment] is the only member
+/// you have to provide.
 abstract class QueryFragment {
   /// Lets subclasses be const.
   const QueryFragment();
@@ -13,21 +18,28 @@ abstract class QueryFragment {
   List<QueryParameter> get referencedParameters => const [];
 
   /// Named fragment spreads referenced by this selection and its children.
+  ///
+  /// Documents read the spreads from [fragment] itself, so this is here for
+  /// your own use.
   Set<String> get referencedFragmentNames => const {};
 }
 
 /// Represents a selectable GraphQL field.
 ///
-/// Use this when a field needs arguments, an alias, or nested selections.
-class QuerySelection extends QueryFragment {
+/// Use this when a field needs arguments, an alias, directives, or nested
+/// selections.
+class QuerySelection extends QueryFragment with _WritableFragment {
   /// The field name as it appears in the GraphQL schema.
   final String name;
 
   /// Optional alias for this field.
   final String? alias;
 
-  /// Field arguments. Arguments are emitted as GraphQL variables.
+  /// Field arguments, as GraphQL variables or as literal values.
   final List<QueryParameter> parameters;
+
+  /// Directives on this field.
+  final List<GraphQLDirective> directives;
 
   /// Scalar fields selected under this field.
   final List<String> fields;
@@ -40,72 +52,92 @@ class QuerySelection extends QueryFragment {
     required this.name,
     this.alias,
     this.parameters = const [],
+    this.directives = const [],
     this.fields = const [],
     this.fragments = const [],
   });
 
   @override
-  List<QueryParameter> get referencedParameters => [
-        ...parameters,
-        for (final fragment in fragments) ...fragment.referencedParameters,
-      ];
-
-  @override
-  Set<String> get referencedFragmentNames => {
-        for (final fragment in fragments) ...fragment.referencedFragmentNames,
-      };
-
-  @override
-  String get fragment {
-    _validate();
-
-    final header = _fieldHeader(
-      name: name,
-      alias: alias,
-      parameters: parameters,
-    );
-
-    return _selection(header: header, fields: fields, fragments: fragments);
-  }
-
-  void _validate() {
+  void _write(StringBuffer out, String indent) {
     validateGraphQLName(name, 'selection name');
 
-    final selectionAlias = alias;
-    if (selectionAlias != null) {
-      validateGraphQLName(selectionAlias, 'selection alias');
+    final alias = this.alias;
+    if (alias != null) {
+      validateGraphQLName(alias, 'selection alias');
+      out.write('$alias: ');
     }
 
-    for (final parameter in parameters) {
-      parameter.validate();
-    }
+    out
+      ..write(name)
+      ..write(_argumentsSource(parameters))
+      ..write(directivesSource(directives));
 
-    _validateFields(fields);
+    if (fields.isNotEmpty || fragments.isNotEmpty) {
+      _writeSelectionSet(out, indent, fields, fragments);
+    }
+  }
+
+  @override
+  void _collect(SelectionReferences into) {
+    into.parameters.addAll(parameters);
+    into.addDirectives(directives);
+    into.addSelections(fragments);
   }
 }
 
 /// A reference to a named GraphQL fragment definition.
-class FragmentSpread extends QueryFragment {
-  /// The fragment name, without the leading `...`.
-  final String name;
+class FragmentSpread extends QueryFragment with _WritableFragment {
+  final String? _name;
+
+  /// The definition this spread brings along, if it has one.
+  final GraphQLFragmentDefinition? definition;
+
+  /// Directives on this spread.
+  final List<GraphQLDirective> directives;
 
   /// Creates a named fragment spread.
-  const FragmentSpread(this.name);
+  ///
+  /// The document needs a definition with this [name] in its
+  /// `fragmentDefinitions`.
+  const FragmentSpread(String name, {this.directives = const []})
+      : _name = name,
+        definition = null;
+
+  /// Creates a spread that brings its [definition] into the document.
+  ///
+  /// The definition does not have to be listed in `fragmentDefinitions`.
+  const FragmentSpread.of(
+    GraphQLFragmentDefinition this.definition, {
+    this.directives = const [],
+  }) : _name = null;
+
+  /// The fragment name, without the leading `...`.
+  String get name => _name ?? definition!.name;
 
   @override
-  Set<String> get referencedFragmentNames => {name};
-
-  @override
-  String get fragment {
+  void _write(StringBuffer out, String indent) {
     validateFragmentName(name, 'fragment spread name');
-    return '...$name';
+    out
+      ..write('...$name')
+      ..write(directivesSource(directives));
+  }
+
+  @override
+  void _collect(SelectionReferences into) {
+    into.spreads.add(this);
+    into.addDirectives(directives);
   }
 }
 
 /// A GraphQL inline fragment, usually used for interfaces and unions.
-class InlineFragment extends QueryFragment {
-  /// The GraphQL type condition.
+class InlineFragment extends QueryFragment with _WritableFragment {
+  /// The GraphQL type condition. Empty for [InlineFragment.untyped].
   final String typeCondition;
+
+  final bool _isTyped;
+
+  /// Directives on this fragment.
+  final List<GraphQLDirective> directives;
 
   /// Scalar fields selected by the inline fragment.
   final List<String> fields;
@@ -116,31 +148,38 @@ class InlineFragment extends QueryFragment {
   /// Creates an inline fragment.
   const InlineFragment({
     required this.typeCondition,
+    this.directives = const [],
     this.fields = const [],
     this.fragments = const [],
-  });
+  }) : _isTyped = true;
+
+  /// Creates an inline fragment without a type condition.
+  ///
+  /// It groups selections of the type around it, so that one directive applies
+  /// to all of them.
+  const InlineFragment.untyped({
+    this.directives = const [],
+    this.fields = const [],
+    this.fragments = const [],
+  })  : typeCondition = '',
+        _isTyped = false;
 
   @override
-  List<QueryParameter> get referencedParameters => [
-        for (final fragment in fragments) ...fragment.referencedParameters,
-      ];
+  void _write(StringBuffer out, String indent) {
+    out.write('...');
+    if (_isTyped) {
+      validateGraphQLName(typeCondition, 'inline fragment type condition');
+      out.write(' on $typeCondition');
+    }
+
+    out.write(directivesSource(directives));
+    _writeSelectionSet(out, indent, fields, fragments);
+  }
 
   @override
-  Set<String> get referencedFragmentNames => {
-        for (final fragment in fragments) ...fragment.referencedFragmentNames,
-      };
-
-  @override
-  String get fragment {
-    validateGraphQLName(typeCondition, 'inline fragment type condition');
-    _validateFields(fields);
-
-    return _selection(
-      header: '... on $typeCondition',
-      fields: fields,
-      fragments: fragments,
-      requireSelection: true,
-    );
+  void _collect(SelectionReferences into) {
+    into.addDirectives(directives);
+    into.addSelections(fragments);
   }
 }
 
@@ -166,31 +205,25 @@ class GraphQLFragmentDefinition {
     this.fragments = const [],
   });
 
-  /// A spread that references this definition.
-  FragmentSpread get spread => FragmentSpread(name);
+  /// A spread that brings this definition into the document.
+  FragmentSpread get spread => FragmentSpread.of(this);
 
   /// Variables referenced by this definition and its children.
-  List<QueryParameter> get referencedParameters => [
-        for (final fragment in fragments) ...fragment.referencedParameters,
-      ];
+  List<QueryParameter> get referencedParameters =>
+      (SelectionReferences()..addSelections(fragments)).parameters;
 
   /// Named fragment spreads referenced by this definition and its children.
-  Set<String> get referencedFragmentNames => {
-        for (final fragment in fragments) ...fragment.referencedFragmentNames,
-      };
+  Set<String> get referencedFragmentNames =>
+      (SelectionReferences()..addSelections(fragments)).fragmentNames;
 
   /// Returns the GraphQL fragment definition.
   String get definition {
     validateFragmentName(name, 'fragment definition name');
     validateGraphQLName(typeCondition, 'fragment type condition');
-    _validateFields(fields);
 
-    return _selection(
-      header: 'fragment $name on $typeCondition',
-      fields: fields,
-      fragments: fragments,
-      requireSelection: true,
-    );
+    final out = StringBuffer('fragment $name on $typeCondition');
+    _writeSelectionSet(out, '', fields, fragments);
+    return out.toString();
   }
 }
 
@@ -205,74 +238,144 @@ mixin SimpleQueryFragment on QueryFragment {
   @override
   String get fragment {
     validateGraphQLName(objectName, 'fragment object name');
-    _validateFields(fields, requireNonEmpty: true);
 
-    return _selection(
-      header: objectName,
-      fields: fields,
-      fragments: const [],
-      requireSelection: true,
-    );
+    final out = StringBuffer(objectName);
+    _writeSelectionSet(out, '', fields, const []);
+    return out.toString();
   }
 }
 
-String _fieldHeader({
-  required String name,
-  required String? alias,
-  required List<QueryParameter> parameters,
-}) {
-  final fieldName = alias == null ? name : '$alias: $name';
-  final arguments = parameters.isEmpty
-      ? ''
-      : '(${parameters.map((parameter) => parameter.argument).join(', ')})';
+/// What a tree of selections refers to, collected in one walk.
+class SelectionReferences {
+  final parameters = <QueryParameter>[];
+  final spreads = <FragmentSpread>[];
+  final _customFragmentNames = <String>{};
 
-  return '$fieldName$arguments';
-}
+  Set<String> get fragmentNames => {
+        for (final spread in spreads) spread.name,
+        ..._customFragmentNames,
+      };
 
-String _selection({
-  required String header,
-  required List<String> fields,
-  required List<QueryFragment> fragments,
-  bool requireSelection = false,
-}) {
-  final hasSelection = fields.isNotEmpty || fragments.isNotEmpty;
-
-  if (!hasSelection) {
-    if (requireSelection) {
-      throw ArgumentError.value(
-        fields,
-        'fields',
-        'A GraphQL selection must include at least one field or fragment.',
-      );
+  void addDirectives(List<GraphQLDirective> directives) {
+    for (final directive in directives) {
+      parameters.addAll(directive.arguments);
     }
-
-    return header;
   }
 
-  final buffer = StringBuffer()..writeln('$header {');
-
-  for (final field in fields) {
-    buffer.writeln('  $field');
+  void addSelections(List<QueryFragment> selections) {
+    for (final selection in selections) {
+      if (_isBuiltIn(selection)) {
+        (selection as _WritableFragment)._collect(this);
+      } else {
+        parameters.addAll(selection.referencedParameters);
+        _customFragmentNames.addAll(selection.referencedFragmentNames);
+      }
+    }
   }
-
-  for (final fragment in fragments) {
-    buffer.writeln(indentBlock(fragment.fragment, 1));
-  }
-
-  buffer.write('}');
-  return buffer.toString();
 }
 
-void _validateFields(List<String> fields, {bool requireNonEmpty = false}) {
-  if (requireNonEmpty && fields.isEmpty) {
+/// Writes [selections] below each other, each on a line of its own.
+void writeSelections(
+  StringBuffer out,
+  String indent,
+  List<QueryFragment> selections,
+) {
+  for (final selection in selections) {
+    if (_isBuiltIn(selection)) {
+      out.write(indent);
+      (selection as _WritableFragment)._write(out, indent);
+    } else {
+      final source = selection.fragment;
+      readSource(
+        source,
+        '${selection.runtimeType}.fragment',
+        (parser) => parser.readSelections(),
+      );
+      out.write(indentBlock(source, indent));
+    }
+    out.writeln();
+  }
+}
+
+/// Returns [directives] with a leading space each.
+String directivesSource(List<GraphQLDirective> directives) {
+  if (directives.isEmpty) return '';
+
+  return directives.map((directive) {
+    validateGraphQLName(directive.name, 'directive name');
+    return ' @${directive.name}${_argumentsSource(directive.arguments)}';
+  }).join();
+}
+
+/// Writes straight into the output of the parent, so that a nested selection
+/// is not copied and indented again on every level.
+mixin _WritableFragment on QueryFragment {
+  void _write(StringBuffer out, String indent);
+
+  void _collect(SelectionReferences into);
+
+  @override
+  List<QueryParameter> get referencedParameters {
+    final references = SelectionReferences();
+    _collect(references);
+    return references.parameters;
+  }
+
+  @override
+  Set<String> get referencedFragmentNames {
+    final references = SelectionReferences();
+    _collect(references);
+    return references.fragmentNames;
+  }
+
+  @override
+  String get fragment {
+    final out = StringBuffer();
+    _write(out, '');
+    return out.toString();
+  }
+}
+
+/// Whether [fragment] can skip its public getters. A subclass may override
+/// them, so it is read through them like any custom fragment.
+bool _isBuiltIn(QueryFragment fragment) {
+  final type = fragment.runtimeType;
+  return type == QuerySelection ||
+      type == FragmentSpread ||
+      type == InlineFragment;
+}
+
+void _writeSelectionSet(
+  StringBuffer out,
+  String indent,
+  List<String> fields,
+  List<QueryFragment> fragments,
+) {
+  if (fields.isEmpty && fragments.isEmpty) {
     throw ArgumentError.value(
-      fields,
+      out.toString().split('\n').last.trim(),
       'fields',
-      'A GraphQL selection must include at least one field.',
+      'A GraphQL selection must include at least one field or fragment.',
     );
   }
+
+  final innerIndent = '$indent  ';
+  out.writeln(' {');
 
   for (final field in fields) {
     validateGraphQLName(field, 'field name');
+    out.writeln('$innerIndent$field');
   }
+
+  writeSelections(out, innerIndent, fragments);
+  out.write('$indent}');
+}
+
+String _argumentsSource(List<QueryParameter> parameters) {
+  if (parameters.isEmpty) return '';
+
+  return '(${parameters.map((parameter) {
+    parameter.validate();
+    return parameter.argument;
+  }).join(', ')})';
 }

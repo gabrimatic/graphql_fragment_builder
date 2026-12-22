@@ -1,8 +1,30 @@
-## 1.2.2
+## 1.3.0
 
-- Fixed using the same variable twice with an equal list or map as its value. It threw an `ArgumentError` because Dart compares lists and maps by identity.
-- Fixed using the same variable twice with the type written as `String!` in one place and as `String` with `isRequired: true` in the other. It threw an `ArgumentError`, although both mean the same.
-- A fragment named `on` now throws an `ArgumentError`. GraphQL reserves that name, so servers rejected the document.
+Everything written for 1.2 still compiles, and documents that were valid come out the same.
+
+Added:
+
+- `GraphQLOperation` for several root fields, a root alias, and directives on the operation.
+- `toJson()` on `GraphQLOperation` and `GraphQLQueryBuilder`. `jsonEncode(operation)` is the body of the HTTP request. Dates, enum values, sets, and objects with a `toJson()` are converted, and an error names the place of a value that cannot be sent.
+- `QueryParameter.literal` for values written into the document: text, numbers, enum values, lists, and input objects, with variables anywhere inside.
+- `GraphQLEnum` for enum values that have another name than in Dart.
+- `GraphQLDirective` on fields, fragment spreads, and inline fragments, with `GraphQLDirective.include` and `GraphQLDirective.skip`.
+- `InlineFragment.untyped` for a group of fields under one directive.
+- `FragmentSpread.of(definition)`, which brings its definition into the document. `definition.spread` does the same.
+- `buildCompactDocument()` for a document without extra whitespace.
+
+Changed:
+
+- Builds now fail with an `ArgumentError` for documents that every server refuses: a fragment that contains itself, an argument given twice, two different fields under one response name, a default value that is not GraphQL or not of its type, a second root field or `__typename` in a subscription, an empty selection set, a fragment named `on`, and custom fragments with broken syntax or variables they do not list.
+- Fragment definitions that the operation does not use are left out, together with their variables. Servers refuse a document with an unused fragment, so one shared list of definitions now works for every operation.
+- The same definition can be listed twice. Two different ones with the same name still throw.
+
+Fixed:
+
+- Using the same variable twice with an equal list, set, or map as its value threw an `ArgumentError`.
+- Using the same variable twice with the type `String!` in one place and `String` with `isRequired: true` in the other threw an `ArgumentError`.
+- A comment in `defaultValue` swallowed the rest of the line.
+- Deeply nested selections were copied again on every level. A document with 300 levels now builds in 1.6 ms instead of 52.6 ms.
 
 ## 1.2.1
 

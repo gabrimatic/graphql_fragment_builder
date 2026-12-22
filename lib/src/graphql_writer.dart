@@ -1,7 +1,10 @@
-final _namePattern = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*$');
+import 'graphql_parser.dart';
+
+final _name = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*$');
+final _simpleType = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*!?$');
 
 void validateGraphQLName(String value, String label) {
-  if (!_namePattern.hasMatch(value)) {
+  if (!_name.hasMatch(value)) {
     throw ArgumentError.value(value, label, 'Must be a valid GraphQL name.');
   }
 }
@@ -16,100 +19,78 @@ void validateFragmentName(String value, String label) {
 }
 
 void validateGraphQLType(String value, String label) {
-  final parser = _GraphQLTypeParser(value.trim());
+  if (_simpleType.hasMatch(value)) return;
 
-  if (!parser.parse()) {
+  try {
+    // Written out again, a type with whitespace or a comment differs.
+    if (GraphQLParser(value).readType() == value) return;
+  } on FormatException {
+    // Reported below.
+  }
+
+  throw ArgumentError.value(
+    value,
+    label,
+    'Must be a valid GraphQL type, such as String, ID!, or [String!]!.',
+  );
+}
+
+/// Checks that [value] is GraphQL source that [type] accepts.
+void validateDefaultValue(String value, String? type, String label) {
+  final ValueNode node;
+  try {
+    node = GraphQLParser(value).readConstantValue();
+  } on FormatException catch (error) {
     throw ArgumentError.value(
       value,
       label,
-      'Must be a valid GraphQL type, such as String, ID!, or [String!]!.',
+      'Must be one GraphQL value, such as 10, "text", or ACTIVE. '
+      '${error.message}.',
+    );
+  }
+
+  if (type != null && !_accepts(type, node)) {
+    final isBareText = node.kind == ValueKind.enumValue &&
+        const ['String', 'ID'].any(type.contains);
+    throw ArgumentError.value(
+      value,
+      label,
+      'Is not a value of the type $type.'
+      '${isBareText ? ' Text needs quotes of its own: \'"$value"\'.' : ''}',
     );
   }
 }
 
-String indentBlock(String value, int levels) {
-  final prefix = '  ' * levels;
+/// Whether [type] can take [value], as far as that is known without a schema.
+bool _accepts(String type, ValueNode value) {
+  if (type.endsWith('!')) {
+    return value.kind != ValueKind.nullValue &&
+        _accepts(type.substring(0, type.length - 1), value);
+  }
 
-  return value
-      .split('\n')
-      .map((line) => line.isEmpty ? line : '$prefix$line')
-      .join('\n');
+  if (value.kind == ValueKind.nullValue) return true;
+
+  if (type.startsWith('[')) {
+    final itemType = type.substring(1, type.length - 1);
+    return value.kind == ValueKind.list
+        ? value.items.every((item) => _accepts(itemType, item))
+        : _accepts(itemType, value);
+  }
+
+  final isInteger =
+      value.kind == ValueKind.number && !value.source.contains(RegExp('[.eE]'));
+
+  return switch (type) {
+    'Int' => isInteger,
+    'Float' => value.kind == ValueKind.number,
+    'String' => value.kind == ValueKind.string,
+    'Boolean' => value.kind == ValueKind.boolean,
+    'ID' => isInteger || value.kind == ValueKind.string,
+    _ => true,
+  };
 }
 
-class _GraphQLTypeParser {
-  _GraphQLTypeParser(this.source);
-
-  final String source;
-  int _index = 0;
-
-  bool parse() {
-    if (source.isEmpty) {
-      return false;
-    }
-
-    return _parseType() && _index == source.length;
-  }
-
-  bool _parseType() {
-    if (_consume('[')) {
-      if (!_parseType()) {
-        return false;
-      }
-
-      if (!_consume(']')) {
-        return false;
-      }
-
-      _consume('!');
-      return true;
-    }
-
-    if (!_parseName()) {
-      return false;
-    }
-
-    _consume('!');
-    return true;
-  }
-
-  bool _parseName() {
-    if (_index >= source.length) {
-      return false;
-    }
-
-    final first = source.codeUnitAt(_index);
-    if (!_isNameStart(first)) {
-      return false;
-    }
-
-    _index++;
-
-    while (_index < source.length) {
-      final codeUnit = source.codeUnitAt(_index);
-      if (!_isNameContinue(codeUnit)) {
-        break;
-      }
-
-      _index++;
-    }
-
-    return true;
-  }
-
-  bool _consume(String token) {
-    if (_index >= source.length || source[_index] != token) {
-      return false;
-    }
-
-    _index++;
-    return true;
-  }
-
-  bool _isNameStart(int codeUnit) =>
-      codeUnit == 95 ||
-      codeUnit >= 65 && codeUnit <= 90 ||
-      codeUnit >= 97 && codeUnit <= 122;
-
-  bool _isNameContinue(int codeUnit) =>
-      _isNameStart(codeUnit) || codeUnit >= 48 && codeUnit <= 57;
-}
+String indentBlock(String value, String indent) => value
+    .split('\n')
+    .map((line) => line.isEmpty ? line : '$indent$line')
+    .join('\n');
