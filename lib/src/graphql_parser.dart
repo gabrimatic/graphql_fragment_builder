@@ -205,6 +205,34 @@ class GraphQLParser {
   /// Reads selections up to the end of the source.
   List<Selection> readSelections() => [for (; !_isDone;) _readSelection()];
 
+  /// Reads one fragment definition, with the parts that only other tools write:
+  /// a description and directives.
+  ({String name, String typeCondition, SelectionSetNode selections})
+      readDefinition() {
+    if (_next.startsWith('"')) _index++;
+    if (!_take('fragment')) _expected('"fragment"');
+
+    final name = _readName();
+    if (!_take('on')) _expected('"on"');
+
+    final typeCondition = _readName();
+    final condition = _readDirectives('fragment $name');
+    if (condition != null) {
+      _failAtLast('@$condition does not work on a fragment definition');
+    }
+
+    final selections = _readSelectionSet();
+    _expectEnd();
+    return (name: name, typeCondition: typeCondition, selections: selections);
+  }
+
+  /// Reads arguments in their parentheses and returns their names.
+  Iterable<String> readArgumentNames(String owner) {
+    final arguments = _readArguments('"$owner"');
+    _expectEnd();
+    return arguments.keys;
+  }
+
   /// Reads one type, such as `[ID!]!`.
   String readType() {
     final type = _readType();

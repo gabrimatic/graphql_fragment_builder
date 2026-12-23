@@ -35,14 +35,22 @@ class OperationDocument {
     _defineAll(root.definitions);
     _reach(root);
 
-    _variables.addAll(root);
-    _variables.addAll(SelectionReferences()..addDirectives(directives));
+    final customVariables = {
+      for (final custom in _custom.values) ...custom.variables,
+      for (final custom in _customDefinitions.values) ...custom.variables,
+    };
+    _variables
+      ..addAll(root, customVariables)
+      ..addAll(
+        SelectionReferences()..addDirectives(directives),
+        customVariables,
+      );
     for (final MapEntry(key: name, value: definitions)
         in _definitions.entries) {
       if (!_spreads.containsKey(name)) continue;
 
       for (final definition in definitions) {
-        _variables.addAll(_references(definition));
+        _variables.addAll(_references(definition), customVariables);
       }
     }
   }
@@ -61,6 +69,8 @@ class OperationDocument {
 
   /// The custom fragments in reach, read once each.
   final _custom = Map<QueryFragment, CustomFragment>.identity();
+  final _customDefinitions =
+      Map<GraphQLFragmentDefinition, CustomDefinition>.identity();
 
   /// The definitions the operation reaches, with the fragments they spread.
   final _spreads = <String, Set<String>>{};
@@ -80,8 +90,9 @@ class OperationDocument {
     return text.substring(0, text.length - 1);
   }
 
-  /// Writes the complete document.
-  String build() {
+  /// Writes the complete document, and returns it with the variables that it
+  /// declares.
+  ({String text, List<QueryParameter> variables}) build() {
     if (_missing.isNotEmpty) {
       final names = _missing.map((name) => '"$name"').join(', ');
       fail(
@@ -91,42 +102,50 @@ class OperationDocument {
     }
 
     final writer = SelectionWriter(_custom);
-    final out = writer.out..write(type.keyword);
-    if (name != null) {
-      out
-        ..write(' ')
-        ..write(name);
-    }
-
-    var separator = '(';
-    for (final parameter in _declaredParameters) {
-      parameter.validate(requireType: true);
-      out
-        ..write(separator)
-        ..write(parameter.definition);
-      separator = ', ';
-    }
-    if (separator != '(') out.write(')');
-
     final condition = writer.writeDirectives(directives, 'the operation');
     if (condition != null) {
       fail('@$condition works on fields and fragments, not on an operation.');
     }
 
-    out.write(' {\n');
+    writer.out.write(' {\n');
     final root = _writeRoot(writer, '  ');
-    out.write('}');
+    writer.out.write('}');
 
     final fragments = <String, FragmentNode>{};
     for (final name in _definitions.keys) {
       if (!_spreads.containsKey(name)) continue;
 
-      out.write('\n\n');
+      writer.out.write('\n\n');
       fragments[name] = _writeDefinition(writer, name);
     }
 
+    // What the text uses decides what the document declares, because servers
+    // refuse a variable that has only one of the two.
+    final used = writer.variables;
+    final declared = [
+      for (final variable in _variables.all)
+        if (used.contains(variable.name)) variable..validate(requireType: true),
+    ];
+    if (declared.length < used.length) {
+      final name = used.firstWhere((name) => !_variables.contains(name));
+      fail(
+        'The document uses the variable "$name", but nothing defines it. A '
+        'custom fragment lists its variables in referencedParameters.',
+      );
+    }
+
     _check(root, fragments);
-    return out.toString();
+
+    final header = StringBuffer(type.keyword);
+    if (name != null) header.write(' $name');
+    if (declared.isNotEmpty) {
+      header
+        ..write('(')
+        ..writeAll(declared.map((variable) => variable.definition), ', ')
+        ..write(')');
+    }
+    header.write(writer.out);
+    return (text: header.toString(), variables: declared);
   }
 
   /// The values of all variables in reach, as they were given.
@@ -135,20 +154,19 @@ class OperationDocument {
       );
 
   /// The values of all variables in reach, as `jsonEncode` accepts them.
-  Map<String, Object?> get jsonVariables => _toJson(_variables.all);
+  Map<String, Object?> get jsonVariables => toJson(_variables.all);
 
-  /// The values of the variables that the document declares.
-  Map<String, Object?> get declaredJsonVariables =>
-      _toJson(_declaredParameters);
-
-  Map<String, Object?> _toJson(Iterable<QueryParameter> parameters) => {
-        for (final parameter in parameters)
-          if (_isSent(parameter)) parameter.name: _jsonValue(parameter),
+  /// The values of [variables], as `jsonEncode` accepts them.
+  Map<String, Object?> toJson(Iterable<QueryParameter> variables) => {
+        for (final variable in variables)
+          if (_isSent(variable)) variable.name: _jsonValue(variable),
       };
 
   Object? _jsonValue(QueryParameter parameter) {
-    final json =
-        ValueEncoder().toJson(parameter.value, 'variables.${parameter.name}');
+    final json = ValueEncoder().toJson(
+      parameter.toMapEntry().value,
+      'variables.${parameter.name}',
+    );
     if (json == null && _isNonNull(parameter)) _failRequired(parameter);
 
     return json;
@@ -168,27 +186,6 @@ class OperationDocument {
         'The variable "${parameter.name}" is required, but its value is null.',
       );
 
-  /// The variables that the text uses. Servers refuse a document that declares
-  /// others, and a custom fragment may list more than it uses.
-  Iterable<QueryParameter> get _declaredParameters {
-    if (_custom.isEmpty) return _variables.all;
-
-    final used = {..._variables.builtInNames};
-    for (final custom in _custom.values) {
-      for (final name in custom.variables) {
-        if (!_variables.contains(name)) {
-          fail(
-            'A custom fragment uses the variable "$name" without listing it in '
-            'its referencedParameters.',
-          );
-        }
-        used.add(name);
-      }
-    }
-
-    return _variables.all.where((variable) => used.contains(variable.name));
-  }
-
   List<Selection> _writeRoot(SelectionWriter writer, String indent) {
     final nodes = writer.write(indent, selections);
     if (nodes.isEmpty) fail('An operation must select at least one field.');
@@ -198,9 +195,20 @@ class OperationDocument {
 
   FragmentNode _writeDefinition(SelectionWriter writer, String name) {
     final definition = _definitions[name]!.first;
+    final custom = _customDefinitions[definition];
+    if (custom == null) {
+      return FragmentNode(
+        definition.typeCondition,
+        writer.writeDefinition(definition),
+        _spreads[name]!,
+      );
+    }
+
+    writer.out.write(custom.source);
+    writer.variables.addAll(custom.variables);
     return FragmentNode(
-      definition.typeCondition,
-      writer.writeDefinition(definition),
+      custom.typeCondition,
+      custom.selections,
       _spreads[name]!,
     );
   }
@@ -212,9 +220,25 @@ class OperationDocument {
       );
 
   SelectionReferences _references(GraphQLFragmentDefinition definition) =>
-      _definitionReferences[definition] ??=
-          SelectionReferences('fragment ${definition.name}')
-            ..addSelections(definition.fragments);
+      _definitionReferences[definition] ??= _readReferences(definition);
+
+  SelectionReferences _readReferences(GraphQLFragmentDefinition definition) {
+    final references = SelectionReferences('fragment ${definition.name}');
+
+    if (_isBuiltIn(definition)) {
+      references.addSelections(definition.fragments);
+    } else {
+      references.parameters.addAll(definition.referencedParameters);
+      references.addDefinitions(definition.fragments);
+    }
+
+    return references;
+  }
+
+  /// Whether [definition] can skip its public getters, which a class that
+  /// extends or implements it may override.
+  bool _isBuiltIn(GraphQLFragmentDefinition definition) =>
+      definition.runtimeType == GraphQLFragmentDefinition;
 
   /// Adds [definition] and returns whether it was unknown.
   bool _define(GraphQLFragmentDefinition definition) {
@@ -247,6 +271,11 @@ class OperationDocument {
       if (custom.spreads.isNotEmpty) names = {...names, ...custom.spreads};
     });
 
+    _reachNames(names);
+    return names;
+  }
+
+  void _reachNames(Set<String> names) {
     for (final name in names) {
       if (_spreads.containsKey(name)) continue;
 
@@ -257,10 +286,17 @@ class OperationDocument {
       }
 
       _spreads[name] = const {};
-      _spreads[name] = _reach(_references(definitions.first));
+      _spreads[name] = _reachDefinition(definitions.first);
     }
+  }
 
-    return names;
+  Set<String> _reachDefinition(GraphQLFragmentDefinition definition) {
+    if (_isBuiltIn(definition)) return _reach(_references(definition));
+
+    final custom =
+        _customDefinitions[definition] ??= CustomDefinition(definition);
+    _reachNames(custom.spreads);
+    return custom.spreads;
   }
 }
 
@@ -271,32 +307,40 @@ bool _isNonNull(QueryParameter parameter) =>
 class _VariableRegistry {
   final _parameters = <String, QueryParameter>{};
 
-  /// The variables that this package writes itself, so that they are in use.
-  final builtInNames = <String>{};
-
   Iterable<QueryParameter> get all => _parameters.values;
 
   bool contains(String name) => _parameters.containsKey(name);
 
-  void addAll(SelectionReferences references) {
-    final listed = references.listedParameters;
-
+  /// Adds the variables of [references], in the order of the document.
+  ///
+  /// A parameter is a variable when its own text or a custom source has it in
+  /// [customVariables]. Before there was [GraphQLEnum], a subclass wrote an
+  /// enum value into its text instead.
+  void addAll(SelectionReferences references, Set<String> customVariables) {
     for (final parameter in references.parameters) {
-      final isBuiltIn = listed.isEmpty || !listed.contains(parameter);
+      final text = parameter.argument;
+      if (!parameter.isLiteral && isPlainVariable(parameter, text)) {
+        _add(parameter);
+        continue;
+      }
 
-      if (parameter.isLiteral) {
-        ValueEncoder()
-            .variablesIn(parameter.value, parameter.name)
-            .forEach((variable) => _add(variable, isBuiltIn: isBuiltIn));
-      } else {
-        _add(parameter, isBuiltIn: isBuiltIn);
+      final variables = parameter.isLiteral
+          ? ValueEncoder().variablesIn(parameter.value, parameter.name).toList()
+          : [parameter];
+      if (variables.isEmpty) continue;
+
+      final used = readArgument(parameter, text, parameter.name).variables;
+      for (final variable in variables) {
+        final name = variable.name;
+        if (used.contains(name) || customVariables.contains(name)) {
+          _add(variable);
+        }
       }
     }
   }
 
-  void _add(QueryParameter parameter, {required bool isBuiltIn}) {
+  void _add(QueryParameter parameter) {
     parameter.validate();
-    if (isBuiltIn) builtInNames.add(parameter.name);
 
     final current = _parameters[parameter.name];
     _parameters[parameter.name] =
@@ -332,14 +376,27 @@ class _VariableRegistry {
       );
     }
 
+    final isRequired = _isNonNull(current) || _isNonNull(incoming);
+    final omitWhenNull = current.omitWhenNull || incoming.omitWhenNull;
+
+    // One that says everything already may be of a subclass, so it stays.
+    for (final parameter in [current, incoming]) {
+      if (_nullableType(parameter.type) == type &&
+          _isNonNull(parameter) == isRequired &&
+          parameter.defaultValue == defaultValue &&
+          parameter.omitWhenNull == omitWhenNull) {
+        return parameter;
+      }
+    }
+
     return QueryParameter(
       name,
       current.value,
       argumentName: current.argumentName ?? incoming.argumentName,
       type: type,
-      isRequired: _isNonNull(current) || _isNonNull(incoming),
+      isRequired: isRequired,
       defaultValue: defaultValue,
-      omitWhenNull: current.omitWhenNull || incoming.omitWhenNull,
+      omitWhenNull: omitWhenNull,
     )..validate();
   }
 

@@ -76,7 +76,7 @@ class GraphQLOperation {
   /// Throws an [ArgumentError] when a server would refuse the document for a
   /// reason that is visible without its schema, and a [StateError] when a
   /// variable has no type.
-  String buildDocument() => _document.build();
+  String buildDocument() => _document.build().text;
 
   /// Builds the same document without the whitespace that GraphQL ignores.
   String buildCompactDocument() => compactSource(buildDocument());
@@ -91,11 +91,11 @@ class GraphQLOperation {
   /// Throws what [buildDocument] and [jsonVariables] throw.
   Map<String, Object?> toJson() {
     final document = _document;
-    final query = document.build();
-    final variables = document.declaredJsonVariables;
+    final (:text, variables: declared) = document.build();
+    final variables = document.toJson(declared);
 
     return {
-      'query': query,
+      'query': text,
       if (variables.isNotEmpty) 'variables': variables,
       if (name != null) 'operationName': name,
     };

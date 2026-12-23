@@ -276,6 +276,66 @@ class CustomFragment {
   late final Set<String> spreads;
 }
 
+/// The source of a definition whose class may override it, read once.
+class CustomDefinition {
+  CustomDefinition(GraphQLFragmentDefinition definition)
+      : source = definition.definition {
+    final name = definition.name;
+    describeSyntaxError('The definition of the fragment "$name"', () {
+      final parser = GraphQLParser(source);
+      final content = parser.readDefinition();
+      if (content.name != name) {
+        fail('The definition of the fragment "$name" defines '
+            '"${content.name}" instead.');
+      }
+
+      typeCondition = content.typeCondition;
+      selections = content.selections;
+      variables = parser.variables;
+      spreads = parser.spreads;
+    });
+  }
+
+  final String source;
+  late final String typeCondition;
+  late final SelectionSetNode selections;
+  late final Set<String> variables;
+  late final Set<String> spreads;
+}
+
+/// Reads the text of [parameter], which a subclass may override: the names of
+/// its arguments and the variables it uses.
+({Iterable<String> names, Set<String> variables}) readArgument(
+  QueryParameter parameter,
+  String text,
+  String owner,
+) {
+  // Nothing stands for an argument that is left out.
+  if (text.trim().isEmpty) return (names: const [], variables: const {});
+
+  return describeSyntaxError(
+    'The argument "${parameter.name}" of "$owner"',
+    () {
+      final parser = GraphQLParser('($text)');
+      return (
+        names: parser.readArgumentNames(owner),
+        variables: parser.variables,
+      );
+    },
+  );
+}
+
+/// Whether [text] is what [parameter] writes unless a subclass overrides it.
+bool isPlainVariable(QueryParameter parameter, String text) {
+  final name = parameter.name;
+  final argumentName = parameter.argumentName ?? name;
+
+  return text.length == argumentName.length + 3 + name.length &&
+      text.startsWith(argumentName) &&
+      text.startsWith(r': $', argumentName.length) &&
+      text.endsWith(name);
+}
+
 /// What a tree of selections refers to, collected in one walk.
 class SelectionReferences {
   /// [root] is the name for the place where the walk starts.
@@ -283,11 +343,9 @@ class SelectionReferences {
 
   final List<String> _path;
 
-  /// The arguments in the order of the document.
+  /// The arguments in the order of the document, and those that custom
+  /// fragments list.
   final parameters = <QueryParameter>[];
-
-  /// Those of [parameters] that a custom fragment lists.
-  final listedParameters = Set<QueryParameter>.identity();
   final spreads = <String>{};
 
   /// The definitions that come with a spread.
@@ -313,17 +371,25 @@ class SelectionReferences {
       if (_isBuiltIn(selection)) {
         (selection as _WritableFragment)._collect(this);
       } else {
-        final listed = selection.referencedParameters;
-        parameters.addAll(listed);
-        listedParameters.addAll(listed);
+        parameters.addAll(selection.referencedParameters);
         customFragments[selection] ??= _path.join('.');
+        addDefinitions([selection]);
+      }
+    }
+  }
 
-        // A subclass of a built-in selection still brings its definitions.
-        if (selection is _WritableFragment) {
-          final inner = SelectionReferences();
-          selection._collect(inner);
-          definitions.addAll(inner.definitions);
-        }
+  /// Adds the definitions that come with the spreads in [selections].
+  ///
+  /// It uses public members only, because it also sees classes that extend or
+  /// implement the built-in ones.
+  void addDefinitions(List<QueryFragment> selections) {
+    for (final selection in selections) {
+      switch (selection) {
+        case FragmentSpread(:final definition):
+          if (definition != null) definitions.add(definition);
+        case QuerySelection(:final fragments) ||
+              InlineFragment(:final fragments):
+          addDefinitions(fragments);
       }
     }
   }
@@ -338,6 +404,9 @@ class SelectionWriter {
 
   final Map<QueryFragment, CustomFragment> _custom;
   final out = StringBuffer();
+
+  /// The variables in the text so far.
+  final variables = <String>{};
 
   SelectionSetNode writeDefinition(GraphQLFragmentDefinition definition) {
     final GraphQLFragmentDefinition(:name, :typeCondition) = definition;
@@ -396,6 +465,7 @@ class SelectionWriter {
         final custom = _custom[fragment] ??= CustomFragment(fragment.fragment);
         out.write(indentBlock(custom.source, indent));
         selections.addAll(custom.selections);
+        variables.addAll(custom.variables);
       }
       out.write('\n');
     }
@@ -404,24 +474,43 @@ class SelectionWriter {
   }
 
   /// Writes the arguments of [owner] and returns their source.
-  String writeArguments(List<QueryParameter> parameters, String owner) {
+  ///
+  /// [names] takes the names of the arguments.
+  String writeArguments(
+    List<QueryParameter> parameters,
+    String owner, [
+    List<String>? names,
+  ]) {
     if (parameters.isEmpty) return '';
+
+    final given = names ?? <String>[];
+    void addName(String name) {
+      if (given.contains(name)) {
+        fail('"$owner" gets the argument "$name" twice.');
+      }
+      given.add(name);
+    }
 
     final source = StringBuffer('(');
     for (var i = 0; i < parameters.length; i++) {
       final parameter = parameters[i]..validate();
-      final name = _argumentName(parameter);
-      for (var j = 0; j < i; j++) {
-        if (_argumentName(parameters[j]) == name) {
-          fail('"$owner" gets the argument "$name" twice.');
-        }
+      final text = parameter.argument;
+
+      if (isPlainVariable(parameter, text)) {
+        addName(parameter.argumentName ?? parameter.name);
+        variables.add(parameter.name);
+      } else {
+        final argument = readArgument(parameter, text, owner);
+        argument.names.forEach(addName);
+        variables.addAll(argument.variables);
       }
 
       if (i > 0) source.write(', ');
-      source.write(parameter.argument);
+      source.write(text);
     }
-    source.write(')');
+    if (given.isEmpty) return '';
 
+    source.write(')');
     final text = source.toString();
     out.write(text);
     return text;
@@ -433,19 +522,19 @@ class SelectionWriter {
     if (directives.isEmpty) return null;
 
     String? condition;
-    final names = <String>{};
+    final seen = <String>{};
     for (final directive in directives) {
       final name = directive.name;
       validateGraphQLName(name, 'directive name');
       out.write(' @$name');
 
-      final arguments = directive.arguments;
-      writeArguments(arguments, '@$name');
+      final arguments = <String>[];
+      writeArguments(directive.arguments, '@$name', arguments);
 
-      final isNew = names.add(name);
+      final isNew = seen.add(name);
       if (name == 'include' || name == 'skip') {
         if (!isNew) fail('"$owner" has @$name twice.');
-        if (arguments.length != 1 || _argumentName(arguments.first) != 'if') {
+        if (arguments.length != 1 || arguments.first != 'if') {
           fail('@$name takes exactly one argument, "if".');
         }
         condition ??= name;
@@ -454,9 +543,6 @@ class SelectionWriter {
 
     return condition;
   }
-
-  String _argumentName(QueryParameter parameter) =>
-      parameter.argumentName ?? parameter.name;
 }
 
 /// Writes straight into the output of the parent, so that a nested selection
@@ -488,8 +574,9 @@ mixin _WritableFragment on QueryFragment {
   }
 }
 
-/// Whether [fragment] can skip its public getters. A subclass may override
-/// them, so it is read through them like any custom fragment.
+/// Whether [fragment] can skip its public getters. A class that extends or
+/// implements a built-in one may answer differently there, so it is read
+/// through them like any custom fragment.
 bool _isBuiltIn(QueryFragment fragment) {
   final type = fragment.runtimeType;
   return type == QuerySelection ||

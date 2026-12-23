@@ -1,6 +1,6 @@
 ## 1.4.0
 
-Everything written for 1.3 still compiles, and valid documents come out the same.
+Code for 1.3 keeps working, and valid documents come out the same, apart from the order named below. Only a class that implements `QueryParameter`, `GraphQLOperation`, or `GraphQLQueryBuilder` instead of extending it has to add the new member.
 
 Added:
 
@@ -9,15 +9,18 @@ Added:
 
 Changed:
 
-- Documents build about twice as fast as in 1.3 and faster than in 1.2. Only your own fragments are still read back, everything else is checked while it is written.
+- Documents build about twice as fast as in 1.3 and faster than in 1.2. Only GraphQL source of your own is still read back, everything else is checked while it is written.
 - Errors name the place, such as `booksByAuthor.reviews.rating`, or the line and column in a custom fragment.
+- A variable inside an object's `toJson()` is defined at the place where it is first used. When the same variable also stands further down, the order of the variable definitions can change.
 - The README and the docs now use `jsonEncode(query.toJson())`. `jsonEncode(query)` still works, but hides the reason when something is wrong.
 
 Fixed:
 
 - `variables` left out variables that a custom fragment lists for source this package cannot see, such as a fragment that your client adds. It no longer needs to build the document either.
 - A variable inside the `toJson()` of an object in a literal was used without being defined.
-- A subclass of `QuerySelection`, `FragmentSpread`, or `InlineFragment` did not bring the definitions of its `FragmentSpread.of`.
+- A subclass of `QuerySelection`, `FragmentSpread`, or `InlineFragment` did not bring the definitions of its `FragmentSpread.of`, and building took twice as long with every level of nested subclasses.
+- A subclass of `GraphQLFragmentDefinition` that overrides `definition` can have directives with braces, a description, and variables in them.
+- A subclass of `QueryParameter` that writes an enum value into its text could not be used twice with different values. A subclass that overrides `toMapEntry()` now decides about its value in `toJson()` too.
 - Two arguments with the same text in different spellings, such as `"a"` and `"\u0061"`, counted as different.
 - Using a variable twice with equal objects that have no `==`, or with the same default value in different spellings, threw an `ArgumentError`.
 - An error inside your own `toJson()` could be reported as a missing `toJson()`.

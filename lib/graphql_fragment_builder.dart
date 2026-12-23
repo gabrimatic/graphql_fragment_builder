@@ -8,5 +8,11 @@ export 'src/graphql_operation.dart' show GraphQLOperation;
 export 'src/graphql_operation_type.dart';
 export 'src/query_builder.dart';
 export 'src/query_fragment.dart'
-    hide CustomFragment, SelectionReferences, SelectionWriter;
+    show
+        FragmentSpread,
+        GraphQLFragmentDefinition,
+        InlineFragment,
+        QueryFragment,
+        QuerySelection,
+        SimpleQueryFragment;
 export 'src/query_parameter.dart';

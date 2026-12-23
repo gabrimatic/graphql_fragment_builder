@@ -67,7 +67,7 @@ class ValueEncoder {
     final simple = _simplify(value, path);
 
     return switch (simple) {
-      GraphQLEnum() => simple.name,
+      GraphQLEnum() => simple.toJson(),
       QueryParameter() => fail(
           'The value of a variable cannot contain the variable '
           '"${simple.name}", but $path does. Use QueryParameter.literal for '
@@ -106,12 +106,10 @@ class ValueEncoder {
         return value.toList();
     }
 
-    // Only the lookup may fail with this error. One that comes out of the
-    // method itself is a bug the caller has to see.
-    final Object? Function() encode;
+    final dynamic encode;
     try {
       // ignore: avoid_dynamic_calls
-      encode = (value as dynamic).toJson as Object? Function();
+      encode = (value as dynamic).toJson;
     } on NoSuchMethodError {
       if (value is Enum) return GraphQLEnum(value.name);
 
@@ -123,9 +121,27 @@ class ValueEncoder {
       );
     }
 
-    final json = encode();
+    final json = _callToJson(encode, value, path);
     if (value is Enum && json is String) return GraphQLEnum(json);
     return _inside(value, path, () => _simplify(json, path));
+  }
+
+  Object? _callToJson(dynamic encode, Object value, String path) {
+    // An error that comes out of the method is a bug the caller has to see.
+    if (encode is Object? Function()) return encode();
+
+    // A generic method also works without arguments. Its type says so only for
+    // one bound at a time, so it is tried.
+    try {
+      // ignore: avoid_dynamic_calls
+      return encode() as Object?;
+    } on NoSuchMethodError {
+      throw ArgumentError.value(
+        value,
+        path,
+        'Must have a toJson() method that works without arguments',
+      );
+    }
   }
 
   T _inside<T>(Object value, String path, T Function() read) {
