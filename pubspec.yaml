@@ -1,5 +1,5 @@
 name: graphql_fragment_builder
-description: A small Dart builder for GraphQL selection sets, variables, and operation documents.
+description: Build GraphQL queries, variables, and request bodies from Dart objects, checked before you send them. No schema, no code generation.
 version: 1.4.0
 homepage: https://github.com/gabrimatic/graphql_fragment_builder
 repository: https://github.com/gabrimatic/graphql_fragment_builder
@@ -9,6 +9,10 @@ topics:
   - graphql-fragments
   - query-builder
   - dart
+
+screenshots:
+  - description: A query in Dart, the GraphQL document it produces, and an error found before sending.
+    path: assets/hero.png
 
 environment:
   sdk: ^3.5.1

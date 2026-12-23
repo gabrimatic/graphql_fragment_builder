@@ -1,22 +1,25 @@
 # GraphQL Fragment Builder
 
-[![Dart CI](https://github.com/gabrimatic/graphql_fragment_builder/actions/workflows/dart.yml/badge.svg)](https://github.com/gabrimatic/graphql_fragment_builder/actions/workflows/dart.yml)
 [![pub package](https://img.shields.io/pub/v/graphql_fragment_builder.svg)](https://pub.dev/packages/graphql_fragment_builder)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/gabrimatic/graphql_fragment_builder/actions/workflows/dart.yml/badge.svg)](https://github.com/gabrimatic/graphql_fragment_builder/actions/workflows/dart.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/gabrimatic/graphql_fragment_builder/blob/master/LICENSE)
 
-GraphQL Fragment Builder is a small Dart package for building GraphQL documents without assembling strings by hand. You describe the query with Dart objects, and it gives you the document, the variables, and the request body for any HTTP client.
+**Build GraphQL queries from Dart objects instead of strings, and find mistakes before you send them.**
 
-It has no dependencies, needs no schema and no code generation, and checks the document before you send it.
+You describe the query, and the package gives you the document, the variables, and the request body for any HTTP client. It has no dependencies and needs no schema and no code generation.
 
-## Quick Start
+<p align="center">
+  <img src="https://github.com/gabrimatic/graphql_fragment_builder/raw/master/assets/hero.png" width="860" alt="A query described in Dart, the GraphQL document and variables it produces, and an error that names two fields with the same alias">
+</p>
 
-Runtime: **Dart >= 3.5.1**.
+[Quick start](#quick-start) · [Operations](#operations) · [Arguments](#arguments) · [Selection sets](#selection-sets) · [Directives](#directives) · [Validation](#validation)
 
-Add the package:
+## Quick start
 
-```yaml
-dependencies:
-  graphql_fragment_builder: ^1.4.0
+Requirements: **Dart >= 3.5.1**.
+
+```sh
+dart pub add graphql_fragment_builder
 ```
 
 Describe a query and send it:
@@ -87,7 +90,7 @@ fragment BookFields on Book {
 {authorName: Jane Austen, bookLimit: 5, reviewLimit: 3}
 ```
 
-## What It Builds
+## What it builds
 
 `GraphQLQueryBuilder` describes an operation with one root field. `GraphQLOperation` describes one with as many as you need. Both have the same output:
 
@@ -170,7 +173,7 @@ Literals, `jsonVariables`, and `toJson()` accept null, `bool`, numbers, `String`
 
 `defaultValue` is GraphQL source, so text needs its own quotes: `defaultValue: '"dart"'`. A server uses it only when the variable is not sent, so combine it with `omitWhenNull`.
 
-## Selection Sets
+## Selection sets
 
 Use `QuerySelection` when a field needs arguments, an alias, directives, or nested selections:
 
@@ -215,7 +218,7 @@ reviews @include(if: $withReviews) {
 
 Use `InlineFragment.untyped` to put several fields under one directive, and `GraphQLDirective('name', arguments: [...])` for the directives of your server or client. Fields, fragment spreads, inline fragments, and `GraphQLOperation` take directives.
 
-## Your Own Fragments
+## Your own fragments
 
 Mix in `SimpleQueryFragment` when you only need a named object and scalar fields:
 
@@ -254,25 +257,8 @@ A variable without a type throws a `StateError`, everything else an `ArgumentErr
 
 The rest needs the schema and is for the server to say: whether a field, type, or argument exists, whether a value fits your own types, and conflicts that depend on the type of a field.
 
-## Development
+## Links
 
-Install dependencies:
+[Example](https://github.com/gabrimatic/graphql_fragment_builder/tree/master/example) · [API reference](https://pub.dev/documentation/graphql_fragment_builder/latest/) · [Changelog](https://pub.dev/packages/graphql_fragment_builder/changelog) · [Contributing](https://github.com/gabrimatic/graphql_fragment_builder/blob/master/CONTRIBUTING.md) · [Issues](https://github.com/gabrimatic/graphql_fragment_builder/issues)
 
-```sh
-dart pub get
-```
-
-Run the full local check:
-
-```sh
-dart format --output=none --set-exit-if-changed lib test example
-dart analyze --fatal-infos
-dart test
-dart pub publish --dry-run
-```
-
-## Project
-
-Website · [gabrimatic.info](https://gabrimatic.info)<br>
-Source · [github.com/gabrimatic/graphql_fragment_builder](https://github.com/gabrimatic/graphql_fragment_builder)<br>
-Issues · [github.com/gabrimatic/graphql_fragment_builder/issues](https://github.com/gabrimatic/graphql_fragment_builder/issues)
+Created by [Soroush Yousefpour](https://gabrimatic.info)
