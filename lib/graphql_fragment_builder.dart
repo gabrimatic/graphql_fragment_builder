@@ -8,5 +8,5 @@ export 'src/graphql_operation.dart' show GraphQLOperation;
 export 'src/graphql_operation_type.dart';
 export 'src/query_builder.dart';
 export 'src/query_fragment.dart'
-    hide SelectionReferences, directivesSource, writeSelections;
+    hide CustomFragment, SelectionReferences, SelectionWriter;
 export 'src/query_parameter.dart';

@@ -23,7 +23,7 @@ import 'query_fragment.dart';
 /// await http.post(
 ///   endpoint,
 ///   headers: {'Content-Type': 'application/json'},
-///   body: jsonEncode(operation),
+///   body: jsonEncode(operation.toJson()),
 /// );
 /// ```
 ///
@@ -57,15 +57,26 @@ class GraphQLOperation {
     this.directives = const [],
   });
 
-  /// The values of the variables that the document uses, as you gave them.
-  Map<String, dynamic> get variables => resolve().variables;
+  /// The values of the variables in this operation and in the fragments it
+  /// reaches, as you gave them.
+  ///
+  /// Use it for clients that convert values themselves or upload files, and
+  /// [jsonVariables] for all others.
+  Map<String, dynamic> get variables => _document.variables;
+
+  /// The same values as `jsonEncode` accepts them.
+  ///
+  /// Dates are ISO 8601 text in UTC, enum values are their names, and objects
+  /// are what their `toJson()` returns. Throws an [ArgumentError] with the place
+  /// of a value that cannot be sent, or when a required variable is null.
+  Map<String, Object?> get jsonVariables => _document.jsonVariables;
 
   /// Builds the complete GraphQL document.
   ///
   /// Throws an [ArgumentError] when a server would refuse the document for a
   /// reason that is visible without its schema, and a [StateError] when a
   /// variable has no type.
-  String buildDocument() => resolve().write();
+  String buildDocument() => _document.build();
 
   /// Builds the same document without the whitespace that GraphQL ignores.
   String buildCompactDocument() => compactSource(buildDocument());
@@ -73,34 +84,28 @@ class GraphQLOperation {
   /// Returns the body of a GraphQL request over HTTP: `query`, and `variables`
   /// and `operationName` where the operation has them.
   ///
-  /// `jsonEncode` calls this for you. The variables are a copy in which dates
-  /// are ISO 8601 text in UTC and enum values are their names. Throws an
-  /// [ArgumentError] with the place of the value when a variable cannot be
-  /// sent, or when a required variable is null.
+  /// Write `jsonEncode(operation.toJson())`. The shorter `jsonEncode(operation)`
+  /// gives the same text, but `jsonEncode` replaces every error with "Converting
+  /// object to an encodable object failed".
+  ///
+  /// Throws what [buildDocument] and [jsonVariables] throw.
   Map<String, Object?> toJson() {
-    final document = resolve();
-    final variables = document.jsonVariables;
+    final document = _document;
+    final query = document.build();
+    final variables = document.declaredJsonVariables;
 
     return {
-      'query': document.write(),
+      'query': query,
       if (variables.isNotEmpty) 'variables': variables,
       if (name != null) 'operationName': name,
     };
   }
-}
 
-/// Reads an operation. Not exported, as the result is internal.
-extension ResolveOperation on GraphQLOperation {
-  OperationDocument resolve({String indent = '  '}) => OperationDocument(
+  OperationDocument get _document => OperationDocument(
         type: type,
         name: name,
-        directives: (
-          source: directivesSource(directives),
-          parameters:
-              (SelectionReferences()..addDirectives(directives)).parameters,
-        ),
+        directives: directives,
         selections: selections,
         fragmentDefinitions: fragmentDefinitions,
-        indent: indent,
       );
 }

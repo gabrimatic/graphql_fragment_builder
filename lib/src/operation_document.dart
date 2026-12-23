@@ -1,164 +1,220 @@
+import 'graphql_directive.dart';
 import 'graphql_operation_type.dart';
-import 'graphql_parser.dart';
 import 'graphql_value.dart';
 import 'graphql_writer.dart';
 import 'query_fragment.dart';
 import 'query_parameter.dart';
 import 'selection_rules.dart';
 
-/// One operation with everything it needs: its text, the fragment definitions
-/// it reaches, and the variables it uses.
+/// One operation with everything it refers to: the fragment definitions it
+/// reaches and the variables of both.
+///
+/// Creating it follows the references. Only [build] and [buildSelections] write
+/// and check the text.
 class OperationDocument {
   OperationDocument({
     required this.type,
     required this.name,
     required this.directives,
-    required List<QueryFragment> selections,
+    required this.selections,
     required List<GraphQLFragmentDefinition> fragmentDefinitions,
-    String indent = '  ',
   }) {
     final name = this.name;
     if (name != null) validateGraphQLName(name, 'operation name');
+    if (selections.isEmpty) {
+      fail('An operation must select at least one field.');
+    }
 
     // The listed definitions first, because they keep their order.
     fragmentDefinitions.forEach(_define);
     for (final definition in fragmentDefinitions) {
-      _defineSpreads(
-          SelectionReferences()..addSelections(definition.fragments));
+      _defineAll(_references(definition).definitions);
     }
 
-    if (selections.isEmpty) {
-      throw ArgumentError(
-        'An operation must select at least one field.',
-        'selections',
-      );
-    }
+    final root = SelectionReferences()..addSelections(selections);
+    _defineAll(root.definitions);
+    _reach(root);
 
-    final references = SelectionReferences()..addSelections(selections);
-    _defineSpreads(references);
+    _variables.addAll(root);
+    _variables.addAll(SelectionReferences()..addDirectives(directives));
+    for (final MapEntry(key: name, value: definitions)
+        in _definitions.entries) {
+      if (!_spreads.containsKey(name)) continue;
 
-    final out = StringBuffer();
-    writeSelections(out, indent, selections);
-    body = out.toString();
-
-    final (parser, rootSelections) = _parse(body, 'selections');
-    _selections = rootSelections;
-    _usedVariables.addAll(parser.variables);
-    _readDirectives();
-    _readFragments(parser.spreads);
-
-    final variables = _VariableRegistry()
-      ..addAll(references.parameters)
-      ..addAll(directives.parameters);
-    for (final name in _definitions.keys.where(_fragments.containsKey)) {
-      for (final definition in _definitions[name]!) {
-        variables.addAll(definition.referencedParameters);
+      for (final definition in definitions) {
+        _variables.addAll(_references(definition));
       }
     }
-    // Servers reject a document that defines a variable without using it.
-    variables._parameters
-        .removeWhere((name, _) => !_usedVariables.contains(name));
-    parameters = variables._parameters.values.toList();
   }
 
   final GraphQLOperationType type;
   final String? name;
-
-  /// The operation directives as source, and their arguments.
-  final ({String source, List<QueryParameter> parameters}) directives;
-
-  /// The text of the root selections.
-  late final String body;
-
-  /// The variables in use, each once.
-  late final List<QueryParameter> parameters;
-
-  late final List<Selection> _selections;
+  final List<GraphQLDirective> directives;
+  final List<QueryFragment> selections;
 
   /// Every known definition by name. Several with one name are all equal.
   final _definitions = <String, List<GraphQLFragmentDefinition>>{};
 
-  /// The definitions the operation reaches, in the order they were reached.
-  final _fragments = <String, FragmentNode>{};
-  final _definitionSources = <String, String>{};
-  final _missingFragments = <String>{};
-  final _usedVariables = <String>{};
+  /// What each definition refers to.
+  final _definitionReferences =
+      Map<GraphQLFragmentDefinition, SelectionReferences>.identity();
 
-  /// Checks what a server would refuse in the selections and fragments.
-  void checkSelections() => SelectionRules(_fragments).check(
-        _selections,
-        isSubscription: type == GraphQLOperationType.subscription,
-      );
+  /// The custom fragments in reach, read once each.
+  final _custom = Map<QueryFragment, CustomFragment>.identity();
 
-  /// Returns the complete document.
-  String write() {
-    if (_missingFragments.isNotEmpty) {
-      throw ArgumentError.value(
-        _missingFragments.join(', '),
-        'fragmentDefinitions',
-        'Every fragment spread in a document needs a matching definition.',
+  /// The definitions the operation reaches, with the fragments they spread.
+  final _spreads = <String, Set<String>>{};
+  final _missing = <String>{};
+  final _variables = _VariableRegistry();
+
+  /// Writes the root selections alone.
+  String buildSelections() {
+    final writer = SelectionWriter(_custom);
+    final nodes = _writeRoot(writer, '');
+    _check(nodes, {
+      for (final name in _spreads.keys)
+        name: _writeDefinition(SelectionWriter(_custom), name),
+    });
+
+    final text = writer.out.toString();
+    return text.substring(0, text.length - 1);
+  }
+
+  /// Writes the complete document.
+  String build() {
+    if (_missing.isNotEmpty) {
+      final names = _missing.map((name) => '"$name"').join(', ');
+      fail(
+        'The document spreads $names without a definition. Add it to '
+        'fragmentDefinitions, or spread it with FragmentSpread.of.',
       );
     }
 
-    final undefined = _usedVariables
-        .difference({for (final parameter in parameters) parameter.name});
-    if (undefined.isNotEmpty) {
-      throw ArgumentError.value(
-        undefined.join(', '),
-        'parameters',
-        'The document uses these variables, but no QueryParameter defines '
-            'them. A custom fragment lists its own in referencedParameters.',
-      );
+    final writer = SelectionWriter(_custom);
+    final out = writer.out..write(type.keyword);
+    if (name != null) {
+      out
+        ..write(' ')
+        ..write(name);
     }
 
-    for (final parameter in parameters) {
+    var separator = '(';
+    for (final parameter in _declaredParameters) {
       parameter.validate(requireType: true);
+      out
+        ..write(separator)
+        ..write(parameter.definition);
+      separator = ', ';
+    }
+    if (separator != '(') out.write(')');
+
+    final condition = writer.writeDirectives(directives, 'the operation');
+    if (condition != null) {
+      fail('@$condition works on fields and fragments, not on an operation.');
     }
 
-    checkSelections();
+    out.write(' {\n');
+    final root = _writeRoot(writer, '  ');
+    out.write('}');
 
-    final out = StringBuffer(type.keyword);
-    if (name != null) out.write(' $name');
-    if (parameters.isNotEmpty) {
-      out.write('(${parameters.map((p) => p.definition).join(', ')})');
-    }
-
-    out
-      ..write(directives.source)
-      ..writeln(' {')
-      ..write(body)
-      ..write('}');
-
+    final fragments = <String, FragmentNode>{};
     for (final name in _definitions.keys) {
-      final source = _definitionSources[name];
-      if (source != null) out.write('\n\n$source');
+      if (!_spreads.containsKey(name)) continue;
+
+      out.write('\n\n');
+      fragments[name] = _writeDefinition(writer, name);
     }
 
+    _check(root, fragments);
     return out.toString();
   }
 
-  Map<String, dynamic> get variables =>
-      Map.fromEntries(parameters.map((parameter) => parameter.toMapEntry()));
+  /// The values of all variables in reach, as they were given.
+  Map<String, dynamic> get variables => Map.fromEntries(
+        _variables.all.where(_isSent).map((variable) => variable.toMapEntry()),
+      );
 
-  /// Returns the variables as a copy that `jsonEncode` accepts.
-  Map<String, Object?> get jsonVariables => {
+  /// The values of all variables in reach, as `jsonEncode` accepts them.
+  Map<String, Object?> get jsonVariables => _toJson(_variables.all);
+
+  /// The values of the variables that the document declares.
+  Map<String, Object?> get declaredJsonVariables =>
+      _toJson(_declaredParameters);
+
+  Map<String, Object?> _toJson(Iterable<QueryParameter> parameters) => {
         for (final parameter in parameters)
-          parameter.name: _jsonVariable(parameter),
+          if (_isSent(parameter)) parameter.name: _jsonValue(parameter),
       };
 
-  Object? _jsonVariable(QueryParameter parameter) {
-    final path = 'variables.${parameter.name}';
+  Object? _jsonValue(QueryParameter parameter) {
+    final json =
+        ValueEncoder().toJson(parameter.value, 'variables.${parameter.name}');
+    if (json == null && _isNonNull(parameter)) _failRequired(parameter);
 
-    if (parameter.value == null && _isNonNull(parameter)) {
-      throw ArgumentError.value(
-        null,
-        path,
-        'A required variable needs a value.',
-      );
+    return json;
+  }
+
+  /// Whether the request has a value for [parameter].
+  bool _isSent(QueryParameter parameter) {
+    if (!parameter.omitWhenNull || parameter.value != null) return true;
+    if (_isNonNull(parameter) && parameter.defaultValue == null) {
+      _failRequired(parameter);
     }
 
-    return ValueEncoder().toJson(parameter.value, path);
+    return false;
   }
+
+  Never _failRequired(QueryParameter parameter) => fail(
+        'The variable "${parameter.name}" is required, but its value is null.',
+      );
+
+  /// The variables that the text uses. Servers refuse a document that declares
+  /// others, and a custom fragment may list more than it uses.
+  Iterable<QueryParameter> get _declaredParameters {
+    if (_custom.isEmpty) return _variables.all;
+
+    final used = {..._variables.builtInNames};
+    for (final custom in _custom.values) {
+      for (final name in custom.variables) {
+        if (!_variables.contains(name)) {
+          fail(
+            'A custom fragment uses the variable "$name" without listing it in '
+            'its referencedParameters.',
+          );
+        }
+        used.add(name);
+      }
+    }
+
+    return _variables.all.where((variable) => used.contains(variable.name));
+  }
+
+  List<Selection> _writeRoot(SelectionWriter writer, String indent) {
+    final nodes = writer.write(indent, selections);
+    if (nodes.isEmpty) fail('An operation must select at least one field.');
+
+    return nodes;
+  }
+
+  FragmentNode _writeDefinition(SelectionWriter writer, String name) {
+    final definition = _definitions[name]!.first;
+    return FragmentNode(
+      definition.typeCondition,
+      writer.writeDefinition(definition),
+      _spreads[name]!,
+    );
+  }
+
+  void _check(List<Selection> root, Map<String, FragmentNode> fragments) =>
+      SelectionRules(fragments).check(
+        SelectionSetNode(const [], root),
+        isSubscription: type == GraphQLOperationType.subscription,
+      );
+
+  SelectionReferences _references(GraphQLFragmentDefinition definition) =>
+      _definitionReferences[definition] ??=
+          SelectionReferences('fragment ${definition.name}')
+            ..addSelections(definition.fragments);
 
   /// Adds [definition] and returns whether it was unknown.
   bool _define(GraphQLFragmentDefinition definition) {
@@ -168,147 +224,123 @@ class OperationDocument {
     if (known.any((other) => identical(other, definition))) return false;
 
     if (known.isNotEmpty && known.first.definition != definition.definition) {
-      throw ArgumentError.value(
-        definition.name,
-        'fragmentDefinitions',
-        'Two different fragments have this name.',
-      );
+      fail('Two different fragments have the name "${definition.name}".');
     }
 
     known.add(definition);
     return true;
   }
 
-  /// Adds the definitions that come with the spreads in [references].
-  void _defineSpreads(SelectionReferences references) {
-    for (final spread in references.spreads) {
-      final definition = spread.definition;
-      if (definition != null && _define(definition)) {
-        _defineSpreads(
-            SelectionReferences()..addSelections(definition.fragments));
-      }
+  void _defineAll(List<GraphQLFragmentDefinition> definitions) {
+    for (final definition in definitions) {
+      if (_define(definition)) _defineAll(_references(definition).definitions);
     }
   }
 
-  void _readDirectives() {
-    if (directives.source.isEmpty) return;
+  /// Follows the spreads in [references] and returns their names.
+  Set<String> _reach(SelectionReferences references) {
+    var names = references.spreads;
 
-    final (parser, names) = readSource(
-      directives.source,
-      'directives',
-      (parser) => (parser, parser.readDirectives()),
-    );
-    _usedVariables.addAll(parser.variables);
+    references.customFragments.forEach((fragment, path) {
+      final custom =
+          _custom[fragment] ??= CustomFragment(fragment.fragment, path);
+      if (custom.spreads.isNotEmpty) names = {...names, ...custom.spreads};
+    });
 
-    for (final name in const ['include', 'skip']) {
-      if (names.contains(name)) {
-        throw ArgumentError.value(
-          name,
-          'directives',
-          'Works on fields and fragments, not on an operation.',
-        );
-      }
-    }
-  }
+    for (final name in names) {
+      if (_spreads.containsKey(name)) continue;
 
-  void _readFragments(Set<String> names) {
-    final pending = names.toList();
-
-    while (pending.isNotEmpty) {
-      final name = pending.removeLast();
-      if (_fragments.containsKey(name)) continue;
-
-      final definition = _definitions[name]?.first;
-      if (definition == null) {
-        _missingFragments.add(name);
+      final definitions = _definitions[name];
+      if (definitions == null) {
+        _missing.add(name);
         continue;
       }
 
-      final source = definition.definition;
-      final start = source.indexOf('{') + 1;
-      final (parser, selections) =
-          _parse(source.substring(start, source.length - 1), 'fragment $name');
-
-      _definitionSources[name] = source;
-      _usedVariables.addAll(parser.variables);
-      _fragments[name] = FragmentNode(
-        definition.typeCondition,
-        selections,
-        parser.spreads,
-      );
-      pending.addAll(parser.spreads);
+      _spreads[name] = const {};
+      _spreads[name] = _reach(_references(definitions.first));
     }
-  }
 
-  (GraphQLParser, List<Selection>) _parse(String source, String label) =>
-      readSource(
-        source,
-        label,
-        (parser) => (parser, parser.readSelections()),
-      );
+    return names;
+  }
 }
 
 bool _isNonNull(QueryParameter parameter) =>
     parameter.isRequired || (parameter.type?.trim().endsWith('!') ?? false);
 
+/// The variables of an operation, each once.
 class _VariableRegistry {
   final _parameters = <String, QueryParameter>{};
 
-  void addAll(Iterable<QueryParameter> parameters) => parameters.forEach(_add);
+  /// The variables that this package writes itself, so that they are in use.
+  final builtInNames = <String>{};
 
-  void _add(QueryParameter parameter) {
-    if (parameter.isLiteral) return _addNested(parameter.value);
+  Iterable<QueryParameter> get all => _parameters.values;
 
+  bool contains(String name) => _parameters.containsKey(name);
+
+  void addAll(SelectionReferences references) {
+    final listed = references.listedParameters;
+
+    for (final parameter in references.parameters) {
+      final isBuiltIn = listed.isEmpty || !listed.contains(parameter);
+
+      if (parameter.isLiteral) {
+        ValueEncoder()
+            .variablesIn(parameter.value, parameter.name)
+            .forEach((variable) => _add(variable, isBuiltIn: isBuiltIn));
+      } else {
+        _add(parameter, isBuiltIn: isBuiltIn);
+      }
+    }
+  }
+
+  void _add(QueryParameter parameter, {required bool isBuiltIn}) {
     parameter.validate();
+    if (isBuiltIn) builtInNames.add(parameter.name);
 
     final current = _parameters[parameter.name];
     _parameters[parameter.name] =
         current == null ? parameter : _merge(current, parameter);
   }
 
-  /// Finds the variables inside a literal value.
-  void _addNested(Object? value) {
-    switch (value) {
-      case QueryParameter():
-        _add(value);
-      case Map():
-        value.values.forEach(_addNested);
-      case Iterable():
-        value.forEach(_addNested);
-    }
-  }
-
   QueryParameter _merge(QueryParameter current, QueryParameter incoming) {
+    if (identical(current, incoming)) return current;
+
+    final name = current.name;
     if (!_sameValue(current.value, incoming.value)) {
-      throw ArgumentError.value(
-        incoming.name,
-        'parameters',
-        'Duplicate GraphQL variables must use the same value.',
-      );
+      fail('The variable "$name" is used with two different values.');
     }
 
     // `String!` and `String` with isRequired describe the same variable.
-    final type = _mergeOptional(
-      'type',
-      _nullableType(current.type),
-      _nullableType(incoming.type),
-      incoming.name,
-    );
-    final defaultValue = _mergeOptional(
-      'defaultValue',
-      current.defaultValue,
-      incoming.defaultValue,
-      incoming.name,
-    );
+    final type = _nullableType(current.type) ?? _nullableType(incoming.type);
+    final incomingType = _nullableType(incoming.type) ?? type;
+    if (type != incomingType) {
+      fail(
+        'The variable "$name" is used with two different types, $type and '
+        '$incomingType.',
+      );
+    }
+
+    final defaultValue = current.defaultValue ?? incoming.defaultValue;
+    final incomingDefault = incoming.defaultValue ?? defaultValue;
+    if (defaultValue != incomingDefault &&
+        readDefaultValue(defaultValue!, name) !=
+            readDefaultValue(incomingDefault!, name)) {
+      fail(
+        'The variable "$name" is used with two different default values, '
+        '$defaultValue and $incomingDefault.',
+      );
+    }
 
     return QueryParameter(
-      current.name,
+      name,
       current.value,
       argumentName: current.argumentName ?? incoming.argumentName,
       type: type,
       isRequired: _isNonNull(current) || _isNonNull(incoming),
       defaultValue: defaultValue,
-    );
+      omitWhenNull: current.omitWhenNull || incoming.omitWhenNull,
+    )..validate();
   }
 
   String? _nullableType(String? type) {
@@ -318,47 +350,31 @@ class _VariableRegistry {
         : trimmed;
   }
 
-  // Lists and maps have no value equality in Dart.
+  /// Whether both values are the same for the server.
   bool _sameValue(Object? a, Object? b) {
-    if (identical(a, b)) return true;
-    if (a is Iterable && b is Iterable) {
-      final (first, second) = (a.toList(), b.toList());
-      return first.length == second.length &&
-          first.indexed.every((item) => _sameValue(item.$2, second[item.$1]));
+    if (identical(a, b) || a == b) return true;
+
+    // Lists, maps and many classes have no value equality in Dart.
+    try {
+      return _sameJson(
+        ValueEncoder().toJson(a, 'value'),
+        ValueEncoder().toJson(b, 'value'),
+      );
+    } on ArgumentError {
+      return false;
+    }
+  }
+
+  bool _sameJson(Object? a, Object? b) {
+    if (a is List && b is List) {
+      return a.length == b.length &&
+          a.indexed.every((item) => _sameJson(item.$2, b[item.$1]));
     }
     if (a is Map && b is Map) {
       return a.length == b.length &&
           a.keys
-              .every((key) => b.containsKey(key) && _sameValue(a[key], b[key]));
+              .every((key) => b.containsKey(key) && _sameJson(a[key], b[key]));
     }
     return a == b;
-  }
-
-  String? _mergeOptional(
-    String field,
-    String? current,
-    String? incoming,
-    String name,
-  ) {
-    final currentValue = current?.trim();
-    final incomingValue = incoming?.trim();
-
-    if (currentValue == null || currentValue.isEmpty) {
-      return incomingValue;
-    }
-
-    if (incomingValue == null || incomingValue.isEmpty) {
-      return currentValue;
-    }
-
-    if (currentValue != incomingValue) {
-      throw ArgumentError.value(
-        name,
-        'parameters',
-        'Duplicate GraphQL variable "$name" has conflicting $field values.',
-      );
-    }
-
-    return currentValue;
   }
 }

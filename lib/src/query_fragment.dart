@@ -58,30 +58,36 @@ class QuerySelection extends QueryFragment with _WritableFragment {
   });
 
   @override
-  void _write(StringBuffer out, String indent) {
-    validateGraphQLName(name, 'selection name');
-
+  Selection _write(SelectionWriter into, String indent) {
+    final name = this.name;
     final alias = this.alias;
+    validateGraphQLName(name, 'selection name');
     if (alias != null) {
       validateGraphQLName(alias, 'selection alias');
-      out.write('$alias: ');
+      into.out.write('$alias: ');
     }
+    into.out.write(name);
 
-    out
-      ..write(name)
-      ..write(_argumentsSource(parameters))
-      ..write(directivesSource(directives));
-
-    if (fields.isNotEmpty || fragments.isNotEmpty) {
-      _writeSelectionSet(out, indent, fields, fragments);
-    }
+    return FieldNode(
+      alias ?? name,
+      name,
+      argumentsSource: into.writeArguments(parameters, name),
+      condition: into.writeDirectives(directives, name),
+      selections: fields.isEmpty && fragments.isEmpty
+          ? null
+          : into.writeSelectionSet(indent, name, fields, fragments),
+    );
   }
 
   @override
   void _collect(SelectionReferences into) {
     into.parameters.addAll(parameters);
     into.addDirectives(directives);
-    into.addSelections(fragments);
+    if (fragments.isNotEmpty) {
+      into._path.add(alias ?? name);
+      into.addSelections(fragments);
+      into._path.removeLast();
+    }
   }
 }
 
@@ -115,16 +121,19 @@ class FragmentSpread extends QueryFragment with _WritableFragment {
   String get name => _name ?? definition!.name;
 
   @override
-  void _write(StringBuffer out, String indent) {
+  Selection _write(SelectionWriter into, String indent) {
+    final name = this.name;
     validateFragmentName(name, 'fragment spread name');
-    out
-      ..write('...$name')
-      ..write(directivesSource(directives));
+    into.out.write('...$name');
+
+    return SpreadNode(name, into.writeDirectives(directives, '...$name'));
   }
 
   @override
   void _collect(SelectionReferences into) {
-    into.spreads.add(this);
+    final definition = this.definition;
+    into.spreads.add(name);
+    if (definition != null) into.definitions.add(definition);
     into.addDirectives(directives);
   }
 }
@@ -165,15 +174,20 @@ class InlineFragment extends QueryFragment with _WritableFragment {
         _isTyped = false;
 
   @override
-  void _write(StringBuffer out, String indent) {
-    out.write('...');
+  Selection _write(SelectionWriter into, String indent) {
     if (_isTyped) {
       validateGraphQLName(typeCondition, 'inline fragment type condition');
-      out.write(' on $typeCondition');
     }
 
-    out.write(directivesSource(directives));
-    _writeSelectionSet(out, indent, fields, fragments);
+    final source = _isTyped ? '... on $typeCondition' : '...';
+    into.out.write(source);
+    final condition = into.writeDirectives(directives, source);
+
+    return InlineNode(
+      _isTyped ? typeCondition : null,
+      into.writeSelectionSet(indent, source, fields, fragments),
+      condition,
+    );
   }
 
   @override
@@ -218,12 +232,8 @@ class GraphQLFragmentDefinition {
 
   /// Returns the GraphQL fragment definition.
   String get definition {
-    validateFragmentName(name, 'fragment definition name');
-    validateGraphQLName(typeCondition, 'fragment type condition');
-
-    final out = StringBuffer('fragment $name on $typeCondition');
-    _writeSelectionSet(out, '', fields, fragments);
-    return out.toString();
+    final writer = SelectionWriter()..writeDefinition(this);
+    return writer.out.toString();
   }
 }
 
@@ -237,23 +247,59 @@ mixin SimpleQueryFragment on QueryFragment {
 
   @override
   String get fragment {
-    validateGraphQLName(objectName, 'fragment object name');
+    final name = objectName;
+    validateGraphQLName(name, 'fragment object name');
 
-    final out = StringBuffer(objectName);
-    _writeSelectionSet(out, '', fields, const []);
-    return out.toString();
+    final writer = SelectionWriter()..out.write(name);
+    writer.writeSelectionSet('', name, fields, const []);
+    return writer.out.toString();
   }
+}
+
+/// The source of a custom fragment, read once.
+class CustomFragment {
+  CustomFragment(this.source, [String path = '']) {
+    describeSyntaxError(
+      path.isEmpty ? 'A custom fragment' : 'The custom fragment at "$path"',
+      () {
+        final parser = GraphQLParser(source);
+        selections = parser.readSelections();
+        variables = parser.variables;
+        spreads = parser.spreads;
+      },
+    );
+  }
+
+  final String source;
+  late final List<Selection> selections;
+  late final Set<String> variables;
+  late final Set<String> spreads;
 }
 
 /// What a tree of selections refers to, collected in one walk.
 class SelectionReferences {
+  /// [root] is the name for the place where the walk starts.
+  SelectionReferences([String? root]) : _path = [if (root != null) root];
+
+  final List<String> _path;
+
+  /// The arguments in the order of the document.
   final parameters = <QueryParameter>[];
-  final spreads = <FragmentSpread>[];
-  final _customFragmentNames = <String>{};
+
+  /// Those of [parameters] that a custom fragment lists.
+  final listedParameters = Set<QueryParameter>.identity();
+  final spreads = <String>{};
+
+  /// The definitions that come with a spread.
+  final definitions = <GraphQLFragmentDefinition>[];
+
+  /// The custom fragments and where they are.
+  final customFragments = Map<QueryFragment, String>.identity();
 
   Set<String> get fragmentNames => {
-        for (final spread in spreads) spread.name,
-        ..._customFragmentNames,
+        ...spreads,
+        for (final fragment in customFragments.keys)
+          ...fragment.referencedFragmentNames,
       };
 
   void addDirectives(List<GraphQLDirective> directives) {
@@ -267,50 +313,156 @@ class SelectionReferences {
       if (_isBuiltIn(selection)) {
         (selection as _WritableFragment)._collect(this);
       } else {
-        parameters.addAll(selection.referencedParameters);
-        _customFragmentNames.addAll(selection.referencedFragmentNames);
+        final listed = selection.referencedParameters;
+        parameters.addAll(listed);
+        listedParameters.addAll(listed);
+        customFragments[selection] ??= _path.join('.');
+
+        // A subclass of a built-in selection still brings its definitions.
+        if (selection is _WritableFragment) {
+          final inner = SelectionReferences();
+          selection._collect(inner);
+          definitions.addAll(inner.definitions);
+        }
       }
     }
   }
 }
 
-/// Writes [selections] below each other, each on a line of its own.
-void writeSelections(
-  StringBuffer out,
-  String indent,
-  List<QueryFragment> selections,
-) {
-  for (final selection in selections) {
-    if (_isBuiltIn(selection)) {
-      out.write(indent);
-      (selection as _WritableFragment)._write(out, indent);
-    } else {
-      final source = selection.fragment;
-      readSource(
-        source,
-        '${selection.runtimeType}.fragment',
-        (parser) => parser.readSelections(),
-      );
-      out.write(indentBlock(source, indent));
-    }
-    out.writeln();
+/// Writes selections and returns what it wrote as nodes, so that only custom
+/// fragments have to be read back.
+class SelectionWriter {
+  /// [custom] has the custom fragments that were already read.
+  SelectionWriter([Map<QueryFragment, CustomFragment>? custom])
+      : _custom = custom ?? Map.identity();
+
+  final Map<QueryFragment, CustomFragment> _custom;
+  final out = StringBuffer();
+
+  SelectionSetNode writeDefinition(GraphQLFragmentDefinition definition) {
+    final GraphQLFragmentDefinition(:name, :typeCondition) = definition;
+    validateFragmentName(name, 'fragment definition name');
+    validateGraphQLName(typeCondition, 'fragment type condition');
+
+    final source = 'fragment $name on $typeCondition';
+    out.write(source);
+    return writeSelectionSet(
+      '',
+      source,
+      definition.fields,
+      definition.fragments,
+    );
   }
-}
 
-/// Returns [directives] with a leading space each.
-String directivesSource(List<GraphQLDirective> directives) {
-  if (directives.isEmpty) return '';
+  /// Writes the braces after [owner] and what is between them.
+  SelectionSetNode writeSelectionSet(
+    String indent,
+    String owner,
+    List<String> fields,
+    List<QueryFragment> fragments,
+  ) {
+    final innerIndent = '$indent  ';
+    out.write(' {\n');
 
-  return directives.map((directive) {
-    validateGraphQLName(directive.name, 'directive name');
-    return ' @${directive.name}${_argumentsSource(directive.arguments)}';
-  }).join();
+    for (final field in fields) {
+      validateGraphQLName(field, 'field name');
+      out
+        ..write(innerIndent)
+        ..write(field)
+        ..write('\n');
+    }
+
+    final selections =
+        fragments.isEmpty ? const <Selection>[] : write(innerIndent, fragments);
+    if (fields.isEmpty && selections.isEmpty) {
+      fail('"$owner" selects nothing. Add at least one field or fragment.');
+    }
+
+    out
+      ..write(indent)
+      ..write('}');
+    return SelectionSetNode(fields, selections);
+  }
+
+  /// Writes [fragments] below each other, each on a line of its own.
+  List<Selection> write(String indent, List<QueryFragment> fragments) {
+    final selections = <Selection>[];
+
+    for (final fragment in fragments) {
+      if (_isBuiltIn(fragment)) {
+        out.write(indent);
+        selections.add((fragment as _WritableFragment)._write(this, indent));
+      } else {
+        final custom = _custom[fragment] ??= CustomFragment(fragment.fragment);
+        out.write(indentBlock(custom.source, indent));
+        selections.addAll(custom.selections);
+      }
+      out.write('\n');
+    }
+
+    return selections;
+  }
+
+  /// Writes the arguments of [owner] and returns their source.
+  String writeArguments(List<QueryParameter> parameters, String owner) {
+    if (parameters.isEmpty) return '';
+
+    final source = StringBuffer('(');
+    for (var i = 0; i < parameters.length; i++) {
+      final parameter = parameters[i]..validate();
+      final name = _argumentName(parameter);
+      for (var j = 0; j < i; j++) {
+        if (_argumentName(parameters[j]) == name) {
+          fail('"$owner" gets the argument "$name" twice.');
+        }
+      }
+
+      if (i > 0) source.write(', ');
+      source.write(parameter.argument);
+    }
+    source.write(')');
+
+    final text = source.toString();
+    out.write(text);
+    return text;
+  }
+
+  /// Writes the directives of [owner] and returns whether one of them is
+  /// `include` or `skip`.
+  String? writeDirectives(List<GraphQLDirective> directives, String owner) {
+    if (directives.isEmpty) return null;
+
+    String? condition;
+    final names = <String>{};
+    for (final directive in directives) {
+      final name = directive.name;
+      validateGraphQLName(name, 'directive name');
+      out.write(' @$name');
+
+      final arguments = directive.arguments;
+      writeArguments(arguments, '@$name');
+
+      final isNew = names.add(name);
+      if (name == 'include' || name == 'skip') {
+        if (!isNew) fail('"$owner" has @$name twice.');
+        if (arguments.length != 1 || _argumentName(arguments.first) != 'if') {
+          fail('@$name takes exactly one argument, "if".');
+        }
+        condition ??= name;
+      }
+    }
+
+    return condition;
+  }
+
+  String _argumentName(QueryParameter parameter) =>
+      parameter.argumentName ?? parameter.name;
 }
 
 /// Writes straight into the output of the parent, so that a nested selection
 /// is not copied and indented again on every level.
 mixin _WritableFragment on QueryFragment {
-  void _write(StringBuffer out, String indent);
+  Selection _write(SelectionWriter into, String indent);
 
   void _collect(SelectionReferences into);
 
@@ -330,9 +482,9 @@ mixin _WritableFragment on QueryFragment {
 
   @override
   String get fragment {
-    final out = StringBuffer();
-    _write(out, '');
-    return out.toString();
+    final writer = SelectionWriter();
+    _write(writer, '');
+    return writer.out.toString();
   }
 }
 
@@ -343,39 +495,4 @@ bool _isBuiltIn(QueryFragment fragment) {
   return type == QuerySelection ||
       type == FragmentSpread ||
       type == InlineFragment;
-}
-
-void _writeSelectionSet(
-  StringBuffer out,
-  String indent,
-  List<String> fields,
-  List<QueryFragment> fragments,
-) {
-  if (fields.isEmpty && fragments.isEmpty) {
-    throw ArgumentError.value(
-      out.toString().split('\n').last.trim(),
-      'fields',
-      'A GraphQL selection must include at least one field or fragment.',
-    );
-  }
-
-  final innerIndent = '$indent  ';
-  out.writeln(' {');
-
-  for (final field in fields) {
-    validateGraphQLName(field, 'field name');
-    out.writeln('$innerIndent$field');
-  }
-
-  writeSelections(out, innerIndent, fragments);
-  out.write('$indent}');
-}
-
-String _argumentsSource(List<QueryParameter> parameters) {
-  if (parameters.isEmpty) return '';
-
-  return '(${parameters.map((parameter) {
-    parameter.validate();
-    return parameter.argument;
-  }).join(', ')})';
 }

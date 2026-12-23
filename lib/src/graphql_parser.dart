@@ -1,38 +1,56 @@
-/// A selection read from GraphQL source.
-sealed class Selection {
-  const Selection(this.directives);
+import 'dart:convert';
 
-  final Set<String> directives;
+/// A selection, as the rules of the specification see it.
+sealed class Selection {
+  const Selection(this.condition);
+
+  /// `include` or `skip` when the selection has one of these directives.
+  final String? condition;
 }
 
 class FieldNode extends Selection {
   const FieldNode(
     this.responseName,
-    this.name,
-    this.arguments,
-    super.directives,
+    this.name, {
+    this.argumentsSource = '',
     this.selections,
-  );
+    String? condition,
+  }) : super(condition);
 
   /// The key in the response: the alias, or the name without one.
   final String responseName;
   final String name;
-  final Map<String, String> arguments;
+
+  /// The arguments with their parentheses, or nothing.
+  final String argumentsSource;
 
   /// Null for a field without a selection set.
-  final List<Selection>? selections;
+  final SelectionSetNode? selections;
+
+  /// The arguments by name, each in one fixed spelling.
+  Map<String, String> get arguments => argumentsSource.isEmpty
+      ? const {}
+      : GraphQLParser(argumentsSource)._readArguments('this field');
 }
 
 class SpreadNode extends Selection {
-  const SpreadNode(this.name, super.directives);
+  const SpreadNode(this.name, super.condition);
 
   final String name;
 }
 
 class InlineNode extends Selection {
-  const InlineNode(this.typeCondition, super.directives, this.selections);
+  const InlineNode(this.typeCondition, this.selections, super.condition);
 
   final String? typeCondition;
+  final SelectionSetNode selections;
+}
+
+class SelectionSetNode {
+  const SelectionSetNode(this.fields, this.selections);
+
+  /// The names of fields without anything else to them.
+  final List<String> fields;
   final List<Selection> selections;
 }
 
@@ -48,44 +66,56 @@ class ValueNode {
   final List<ValueNode> items;
 }
 
-final _numberOrString = RegExp(
-  r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![_0-9A-Za-z.])'
-  r'|"""(?:\\"""|[^"\\]|\\(?!""")|"(?!""))*"""'
-  r'|""(?!")'
-  r'|"(?:[^"\\\n\r]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}|u\{[0-9A-Fa-f]+\}))+"',
-);
+bool isGraphQLName(String value) {
+  if (value.isEmpty || !_startsName(value.codeUnitAt(0))) return false;
 
-final _lineEnd = RegExp(r'[\n\r]');
+  for (var i = 1; i < value.length; i++) {
+    if (!_continuesName(value.codeUnitAt(i))) return false;
+  }
 
-final _punctuators = r'!$&()[]{}:=@|'.codeUnits.toSet();
-
-final _wordStart = RegExp(r'[-_0-9A-Za-z"]');
+  return true;
+}
 
 bool _startsName(int unit) =>
     unit >= 0x61 && unit <= 0x7A ||
     unit >= 0x41 && unit <= 0x5A ||
     unit == 0x5F;
 
-bool _continuesName(int unit) =>
-    _startsName(unit) || unit >= 0x30 && unit <= 0x39;
+bool _isDigit(int unit) => unit >= 0x30 && unit <= 0x39;
 
-bool _isName(String token) =>
-    token.isNotEmpty && _startsName(token.codeUnitAt(0));
+bool _continuesName(int unit) => _startsName(unit) || _isDigit(unit);
 
-/// Reads [source] with [read]. A syntax error becomes an [ArgumentError] that
-/// has the [label] and shows the line.
-T readSource<T>(
-  String source,
-  String label,
-  T Function(GraphQLParser parser) read,
-) {
+final _number = RegExp(
+  r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![_0-9A-Za-z.])',
+);
+
+final _blockString = RegExp(r'"""(?:\\"""|[^"\\]|\\(?!""")|"(?!""))*"""');
+
+final _escape = RegExp(
+  r'\\(?:(["\\/bfnrt])|u([0-9A-Fa-f]{4})|u\{([0-9A-Fa-f]+)\})',
+);
+
+/// A surrogate without its partner. No encoding can carry it.
+final _halfCharacter = RegExp(r'[\uD800-\uDFFF]', unicode: true);
+
+final _lineEnd = RegExp(r'\r\n|[\n\r]');
+
+final _punctuators = r'!$&()[]{}:=@|'.codeUnits.toSet();
+
+/// What an error shows of source that is not a token.
+final _unreadable = RegExp(r'[^\s,()\[\]{}:]+|.', dotAll: true);
+
+/// Runs [read] and describes a syntax error with its place in the source.
+T describeSyntaxError<T>(String subject, T Function() read) {
   try {
-    return read(GraphQLParser(source));
+    return read();
   } on FormatException catch (error) {
-    final before = source.substring(0, error.offset);
-    final line =
-        source.substring(before.lastIndexOf('\n') + 1).split('\n').first;
-    throw ArgumentError.value(line.trim(), label, '${error.message}.');
+    final before =
+        (error.source as String).substring(0, error.offset).split(_lineEnd);
+    throw ArgumentError(
+      '$subject is not valid GraphQL: ${error.message} at line '
+      '${before.length}, column ${before.last.length + 1}.',
+    );
   }
 }
 
@@ -99,7 +129,8 @@ String compactSource(String source) {
   var afterWord = false;
 
   for (final token in GraphQLParser(source)._tokens) {
-    final isWord = token.startsWith(_wordStart);
+    final isWord =
+        !_punctuators.contains(token.codeUnitAt(0)) && token != '...';
     if (afterWord && (isWord || token == '...')) out.write(' ');
     out.write(token);
     afterWord = isWord;
@@ -108,11 +139,14 @@ String compactSource(String source) {
   return out.toString();
 }
 
-/// Reads the parts of GraphQL that this package writes or takes as source.
+/// Reads the parts of GraphQL that this package takes as source.
 ///
-/// Throws a [FormatException] at the first thing a server would not parse.
+/// Throws a [FormatException] at the first thing a server would refuse.
 class GraphQLParser {
   GraphQLParser(this._source) {
+    final half = _source.indexOf(_halfCharacter);
+    if (half >= 0) throw FormatException('half a character', _source, half);
+
     var offset = 0;
 
     while (offset < _source.length) {
@@ -128,6 +162,8 @@ class GraphQLParser {
           final next = _source.indexOf(_lineEnd, offset);
           offset = next < 0 ? _source.length : next;
           continue;
+        case 0x22:
+          end = _endOfString(offset);
         case _ when _startsName(unit):
           var next = offset + 1;
           while (next < _source.length &&
@@ -140,9 +176,10 @@ class GraphQLParser {
         case _ when _source.startsWith('...', offset):
           end = offset + 3;
         case _:
-          final match = _numberOrString.matchAsPrefix(_source, offset);
+          final match = _number.matchAsPrefix(_source, offset);
           if (match == null) {
-            throw FormatException('This is not valid GraphQL', _source, offset);
+            final text = _unreadable.matchAsPrefix(_source, offset)![0]!;
+            throw FormatException('unexpected "$text"', _source, offset);
           }
           end = match.end;
       }
@@ -168,13 +205,6 @@ class GraphQLParser {
   /// Reads selections up to the end of the source.
   List<Selection> readSelections() => [for (; !_isDone;) _readSelection()];
 
-  /// Reads directives up to the end of the source.
-  Set<String> readDirectives() {
-    final directives = _readDirectives();
-    _expectEnd();
-    return directives;
-  }
-
   /// Reads one type, such as `[ID!]!`.
   String readType() {
     final type = _readType();
@@ -189,21 +219,73 @@ class GraphQLParser {
     return value;
   }
 
+  /// Returns the end of the string at [start] after checking its escapes.
+  int _endOfString(int start) {
+    if (_source.startsWith('"""', start)) {
+      return _blockString.matchAsPrefix(_source, start)?.end ??
+          (throw FormatException('text without an end', _source, start));
+    }
+
+    var offset = start + 1;
+    while (offset < _source.length) {
+      switch (_source.codeUnitAt(offset)) {
+        case 0x22:
+          return offset + 1;
+        case 0x0A || 0x0D:
+          throw FormatException('text without an end', _source, start);
+        case 0x5C:
+          offset = _endOfEscape(offset);
+        default:
+          offset++;
+      }
+    }
+
+    throw FormatException('text without an end', _source, start);
+  }
+
+  int _endOfEscape(int offset) {
+    final escape = _escape.matchAsPrefix(_source, offset);
+    if (escape == null) {
+      final end = (offset + 2).clamp(0, _source.length);
+      final text = _source.substring(offset, end);
+      throw FormatException('unknown escape $text', _source, offset);
+    }
+
+    final code = int.tryParse(escape[2] ?? escape[3] ?? '0', radix: 16);
+    if (code != null && code < 0xD800 ||
+        code != null && code > 0xDFFF && code <= 0x10FFFF) {
+      return escape.end;
+    }
+
+    // Two escapes of four digits may stand for one character.
+    if (escape[2] != null && code! < 0xDC00) {
+      final low = _escape.matchAsPrefix(_source, escape.end)?[2];
+      if (low != null && _isLowSurrogate(int.parse(low, radix: 16))) {
+        return escape.end + 6;
+      }
+    }
+
+    throw FormatException(
+      'the escape ${escape[0]} is not a character',
+      _source,
+      offset,
+    );
+  }
+
   bool get _isDone => _index == _tokens.length;
 
   String get _next => _isDone ? '' : _tokens[_index];
 
   /// Fails at the next token.
-  Never _fail(String message) => _isDone
-      ? _failAtLast('$message, but the text ends')
-      : throw FormatException(message, _source, _offsets[_index]);
+  Never _expected(String what) => throw FormatException(
+        'expected $what, found ${_isDone ? 'the end' : '"$_next"'}',
+        _source,
+        _isDone ? _source.length : _offsets[_index],
+      );
 
   /// Fails at the token that was read last.
-  Never _failAtLast(String message) => throw FormatException(
-        message,
-        _source,
-        _index == 0 ? 0 : _offsets[_index - 1],
-      );
+  Never _failAtLast(String message) =>
+      throw FormatException(message, _source, _offsets[_index - 1]);
 
   bool _take(String token) {
     if (_next != token) return false;
@@ -213,63 +295,70 @@ class GraphQLParser {
   }
 
   void _expect(String token) {
-    if (!_take(token)) _fail('Expected "$token"');
+    if (!_take(token)) _expected('"$token"');
   }
 
   void _expectEnd() {
-    if (!_isDone) _fail('Unexpected "$_next"');
+    if (!_isDone) _expected('the end');
   }
 
-  String _readName() {
-    final token = _next;
-    if (!_isName(token)) _fail('Expected a name');
+  bool get _isAtName => !_isDone && _startsName(_next.codeUnitAt(0));
 
-    _index++;
-    return token;
+  String _readName() {
+    if (!_isAtName) _expected('a name');
+
+    return _tokens[_index++];
   }
 
   Selection _readSelection() {
     if (!_take('...')) {
-      final name = _readName();
-      final fieldName = _take(':') ? _readName() : name;
+      final responseName = _readName();
+      final name = _take(':') ? _readName() : responseName;
+
+      final start = _isDone ? _source.length : _offsets[_index];
+      final hasArguments = _next == '(';
+      if (hasArguments) _readArguments('"$name"');
+      final end = hasArguments ? _offsets[_index - 1] + 1 : start;
 
       return FieldNode(
+        responseName,
         name,
-        fieldName,
-        _readArguments(),
-        _readDirectives(),
-        _next == '{' ? _readSelectionSet() : null,
+        argumentsSource: _source.substring(start, end),
+        condition: _readDirectives('"$name"'),
+        selections: _next == '{' ? _readSelectionSet() : null,
       );
     }
 
-    if (_isName(_next) && _next != 'on') {
+    if (_isAtName && _next != 'on') {
       final name = _readName();
       spreads.add(name);
-      return SpreadNode(name, _readDirectives());
+      return SpreadNode(name, _readDirectives('"...$name"'));
     }
 
-    return InlineNode(
-      _take('on') ? _readName() : null,
-      _readDirectives(),
-      _readSelectionSet(),
+    final type = _take('on') ? _readName() : null;
+    final condition =
+        _readDirectives(type == null ? '"..."' : '"... on $type"');
+    return InlineNode(type, _readSelectionSet(), condition);
+  }
+
+  SelectionSetNode _readSelectionSet() {
+    _expect('{');
+    if (_next == '}') _expected('a field or a fragment');
+
+    return SelectionSetNode(
+      const [],
+      [for (; !_take('}');) _readSelection()],
     );
   }
 
-  List<Selection> _readSelectionSet() {
-    _expect('{');
-    if (_next == '}') _fail('A selection set cannot be empty');
-
-    return [for (; !_take('}');) _readSelection()];
-  }
-
-  Map<String, String> _readArguments() {
+  Map<String, String> _readArguments(String place) {
     final arguments = <String, String>{};
-    if (!_take('(')) return arguments;
+    _expect('(');
 
     do {
       final name = _readName();
       if (arguments.containsKey(name)) {
-        _failAtLast('The argument "$name" is given twice');
+        _failAtLast('$place gets the argument "$name" twice');
       }
 
       _expect(':');
@@ -279,23 +368,25 @@ class GraphQLParser {
     return arguments;
   }
 
-  Set<String> _readDirectives() {
-    final directives = <String>{};
+  String? _readDirectives(String place) {
+    String? condition;
+    Set<String>? names;
 
     while (_take('@')) {
       final name = _readName();
-      final isNew = directives.add(name);
-      final arguments = _readArguments();
+      final isNew = (names ??= {}).add(name);
+      final arguments = _next == '(' ? _readArguments('@$name') : const {};
 
       if (name == 'include' || name == 'skip') {
-        if (!isNew) _failAtLast('@$name can be used only once in one place');
+        if (!isNew) _failAtLast('$place has @$name twice');
         if (arguments.length != 1 || !arguments.containsKey('if')) {
           _failAtLast('@$name takes exactly one argument, "if"');
         }
+        condition ??= name;
       }
     }
 
-    return directives;
+    return condition;
   }
 
   String _readType() {
@@ -312,7 +403,7 @@ class GraphQLParser {
 
   ValueNode _readValue({bool isConstant = false}) {
     if (_take(r'$')) {
-      if (isConstant) _fail('A default value cannot use a variable');
+      if (isConstant) _failAtLast('a default value cannot use a variable');
 
       final name = _readName();
       variables.add(name);
@@ -333,7 +424,7 @@ class GraphQLParser {
       while (!_take('}')) {
         final name = _readName();
         if (fields.containsKey(name)) {
-          _failAtLast('The input field "$name" is given twice');
+          _failAtLast('the input field "$name" is given twice');
         }
 
         _expect(':');
@@ -346,16 +437,90 @@ class GraphQLParser {
       return ValueNode(ValueKind.object, '{$source}');
     }
 
-    final token = _next;
-    final kind = switch (token) {
-      'true' || 'false' => ValueKind.boolean,
-      'null' => ValueKind.nullValue,
-      _ when _isName(token) => ValueKind.enumValue,
-      _ when token.startsWith('"') => ValueKind.string,
-      _ when token.startsWith(RegExp('[-0-9]')) => ValueKind.number,
-      _ => _fail('Expected a value'),
-    };
-    _index++;
-    return ValueNode(kind, token);
+    if (_isAtName) {
+      final name = _readName();
+      return ValueNode(
+        switch (name) {
+          'true' || 'false' => ValueKind.boolean,
+          'null' => ValueKind.nullValue,
+          _ => ValueKind.enumValue,
+        },
+        name,
+      );
+    }
+
+    final first = _isDone ? 0 : _next.codeUnitAt(0);
+    if (first == 0x22) {
+      return ValueNode(ValueKind.string, _plainString(_tokens[_index++]));
+    }
+    if (first == 0x2D || _isDigit(first)) {
+      return ValueNode(ValueKind.number, _tokens[_index++]);
+    }
+
+    _expected('a value');
   }
+}
+
+bool _isLowSurrogate(int unit) => unit >= 0xDC00 && unit <= 0xDFFF;
+
+/// Returns the string [token] in the spelling that all equal strings share.
+///
+/// Block strings keep their mark, because servers do not take a block string
+/// and a quoted string for the same argument.
+String _plainString(String token) {
+  if (token.startsWith('"""')) {
+    final text =
+        token.substring(3, token.length - 3).replaceAll(r'\"""', '"""');
+    return '"""${jsonEncode(_blockStringValue(text))}';
+  }
+
+  return jsonEncode(
+    token.substring(1, token.length - 1).replaceAllMapped(_escape, (escape) {
+      final code = escape[2] ?? escape[3];
+      if (code != null) return String.fromCharCode(int.parse(code, radix: 16));
+
+      return switch (escape[1]!) {
+        'b' => '\b',
+        'f' => '\f',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        final character => character,
+      };
+    }),
+  );
+}
+
+/// The `BlockStringValue` of the specification: without the indentation that
+/// all lines share, and without empty lines at the start and the end.
+String _blockStringValue(String text) {
+  final lines = text.split(_lineEnd);
+  bool isBlank(String line) => line.trimLeftBlank().isEmpty;
+
+  int? indent;
+  for (final line in lines.skip(1)) {
+    if (isBlank(line)) continue;
+
+    final width = line.length - line.trimLeftBlank().length;
+    if (indent == null || width < indent) indent = width;
+  }
+
+  final value = [
+    lines.first,
+    for (final line in lines.skip(1))
+      line.length < (indent ?? 0) ? '' : line.substring(indent ?? 0),
+  ];
+  while (value.isNotEmpty && isBlank(value.first)) {
+    value.removeAt(0);
+  }
+  while (value.isNotEmpty && isBlank(value.last)) {
+    value.removeLast();
+  }
+
+  return value.join('\n');
+}
+
+extension on String {
+  /// GraphQL counts only spaces and tabs as indentation.
+  String trimLeftBlank() => replaceFirst(RegExp(r'^[ \t]+'), '');
 }

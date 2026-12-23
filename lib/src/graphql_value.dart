@@ -36,17 +36,42 @@ class ValueEncoder {
     };
   }
 
+  /// Returns the variables inside the literal [value], in reading order.
+  Iterable<QueryParameter> variablesIn(Object? value, String path) sync* {
+    final simple = _simplify(value, path);
+
+    switch (simple) {
+      case QueryParameter(isLiteral: true):
+        yield* variablesIn(simple.value, simple.name);
+      case QueryParameter():
+        yield simple;
+      case List():
+        yield* _inside(value!, path, () {
+          return [
+            for (final (index, item) in simple.indexed)
+              ...variablesIn(item, '$path[$index]'),
+          ];
+        });
+      case Map():
+        yield* _inside(value!, path, () {
+          return [
+            for (final MapEntry(:key, value: item) in simple.entries)
+              ...variablesIn(item, '$path.$key'),
+          ];
+        });
+    }
+  }
+
   /// Returns a copy of [value] that `jsonEncode` accepts.
   Object? toJson(Object? value, String path) {
     final simple = _simplify(value, path);
 
     return switch (simple) {
       GraphQLEnum() => simple.name,
-      QueryParameter() => throw ArgumentError.value(
-          simple.name,
-          path,
-          'A variable value cannot contain another variable. Use '
-          'QueryParameter.literal for the outer value.',
+      QueryParameter() => fail(
+          'The value of a variable cannot contain the variable '
+          '"${simple.name}", but $path does. Use QueryParameter.literal for '
+          'the outer value.',
         ),
       List() => _inside(value!, path, () {
           return [
@@ -69,7 +94,7 @@ class ValueEncoder {
   Object? _simplify(Object? value, String path) {
     switch (value) {
       case double() when !value.isFinite:
-        throw ArgumentError.value(value, path, 'GraphQL has no such number.');
+        throw ArgumentError.value(value, path, 'GraphQL has no such number');
       case null || bool() || num() || String() || List() || Map():
       case GraphQLEnum() || QueryParameter():
         return value;
@@ -81,27 +106,31 @@ class ValueEncoder {
         return value.toList();
     }
 
-    final Object? json;
+    // Only the lookup may fail with this error. One that comes out of the
+    // method itself is a bug the caller has to see.
+    final Object? Function() encode;
     try {
-      json = (value as dynamic).toJson() as Object?;
+      // ignore: avoid_dynamic_calls
+      encode = (value as dynamic).toJson as Object? Function();
     } on NoSuchMethodError {
       if (value is Enum) return GraphQLEnum(value.name);
 
       throw ArgumentError.value(
         value,
         path,
-        'Cannot send a ${value.runtimeType}. Convert it to a String, a number, '
-        'a List or a Map, or give it a toJson() method.',
+        'Must be a String, a number, a bool, a DateTime, an enum value, a List '
+        'or a Map, or have a toJson() method',
       );
     }
 
+    final json = encode();
     if (value is Enum && json is String) return GraphQLEnum(json);
     return _inside(value, path, () => _simplify(json, path));
   }
 
   T _inside<T>(Object value, String path, T Function() read) {
     if (!_open.add(value)) {
-      throw ArgumentError.value(value.runtimeType, path, 'Contains itself.');
+      fail('$path contains itself.');
     }
 
     try {
@@ -113,7 +142,7 @@ class ValueEncoder {
 
   String _key(Object? key, String path) => key is String
       ? key
-      : throw ArgumentError.value(key, path, 'Every map key must be a String.');
+      : throw ArgumentError.value(key, path, 'Every map key must be a String');
 
   String _variable(QueryParameter parameter) {
     if (parameter.isLiteral) return toSource(parameter.value, parameter.name);
@@ -143,7 +172,7 @@ class ValueEncoder {
           throw ArgumentError.value(
             value,
             path,
-            'Contains half of a character, which is not valid text.',
+            'Contains half a character, which no server can read',
           );
         default:
           out.writeCharCode(rune);

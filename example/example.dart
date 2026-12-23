@@ -70,7 +70,7 @@ void main() {
   );
 
   print('\nRequest body:');
-  print(const JsonEncoder.withIndent('  ').convert(home));
+  print(const JsonEncoder.withIndent('  ').convert(home.toJson()));
   print('\nCompact document:');
   print(home.buildCompactDocument());
 }

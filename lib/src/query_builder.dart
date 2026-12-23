@@ -1,5 +1,6 @@
 import 'graphql_operation.dart';
 import 'graphql_operation_type.dart';
+import 'operation_document.dart';
 import 'query_fragment.dart';
 import 'query_parameter.dart';
 
@@ -39,20 +40,28 @@ class GraphQLQueryBuilder {
     this.fragmentDefinitions = const [],
   });
 
-  /// Generates a map of variables referenced by the operation tree.
+  /// The values of the variables in the operation tree, as you gave them.
   ///
-  /// Duplicate variable names are allowed only when they resolve to the same
-  /// value and compatible metadata.
+  /// A variable can be used in several places when its value and type are the
+  /// same everywhere.
   Map<String, dynamic> get variables => _operation.variables;
+
+  /// The same values as `jsonEncode` accepts them.
+  ///
+  /// See [GraphQLOperation.jsonVariables].
+  Map<String, Object?> get jsonVariables => _operation.jsonVariables;
 
   /// Builds the root field selection.
   ///
   /// Use [buildDocument] when you need a complete `query`, `mutation`, or
   /// `subscription` operation.
-  String buildQuery() {
-    final document = _operation.resolve(indent: '')..checkSelections();
-    return document.body.substring(0, document.body.length - 1);
-  }
+  String buildQuery() => OperationDocument(
+        type: operationType,
+        name: operationName,
+        directives: const [],
+        selections: _operation.selections,
+        fragmentDefinitions: fragmentDefinitions,
+      ).buildSelections();
 
   /// Builds a complete GraphQL operation document.
   ///
@@ -67,7 +76,7 @@ class GraphQLQueryBuilder {
 
   /// Returns the body of a GraphQL request over HTTP.
   ///
-  /// `jsonEncode` calls this for you. See [GraphQLOperation.toJson].
+  /// Write `jsonEncode(query.toJson())`. See [GraphQLOperation.toJson].
   Map<String, Object?> toJson() => _operation.toJson();
 
   GraphQLOperation get _operation => GraphQLOperation(

@@ -1,3 +1,28 @@
+## 1.4.0
+
+Everything written for 1.3 still compiles, and valid documents come out the same.
+
+Added:
+
+- `omitWhenNull` on `QueryParameter`. A null value then leaves the variable out of the request while the document stays the same, so the server uses the default value or treats the argument as not given.
+- `jsonVariables` on `GraphQLOperation` and `GraphQLQueryBuilder`: the variables as `jsonEncode` accepts them, for clients that take document and variables separately.
+
+Changed:
+
+- Documents build about twice as fast as in 1.3 and faster than in 1.2. Only your own fragments are still read back, everything else is checked while it is written.
+- Errors name the place, such as `booksByAuthor.reviews.rating`, or the line and column in a custom fragment.
+- The README and the docs now use `jsonEncode(query.toJson())`. `jsonEncode(query)` still works, but hides the reason when something is wrong.
+
+Fixed:
+
+- `variables` left out variables that a custom fragment lists for source this package cannot see, such as a fragment that your client adds. It no longer needs to build the document either.
+- A variable inside the `toJson()` of an object in a literal was used without being defined.
+- A subclass of `QuerySelection`, `FragmentSpread`, or `InlineFragment` did not bring the definitions of its `FragmentSpread.of`.
+- Two arguments with the same text in different spellings, such as `"a"` and `"\u0061"`, counted as different.
+- Using a variable twice with equal objects that have no `==`, or with the same default value in different spellings, threw an `ArgumentError`.
+- An error inside your own `toJson()` could be reported as a missing `toJson()`.
+- These were accepted and are refused now: an operation whose only custom fragment is empty, escapes that are not a character, and `Int` defaults outside 32 bits.
+
 ## 1.3.0
 
 Everything written for 1.2 still compiles, and documents that were valid come out the same.

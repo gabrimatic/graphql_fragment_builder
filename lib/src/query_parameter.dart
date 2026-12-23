@@ -33,10 +33,16 @@ class QueryParameter<T> {
   /// This is GraphQL source: `defaultValue: '10'` produces `$limit: Int = 10`,
   /// and text needs its own quotes, as in `defaultValue: '"dart"'`.
   ///
-  /// The server uses it only when the variable is not sent. [value] is always
-  /// sent, also when it is null, so the default is for people who store the
-  /// document and send their own variables.
+  /// The server uses it only when the variable is not sent. Set [omitWhenNull]
+  /// to get there with a null [value].
   final String? defaultValue;
+
+  /// Whether a null [value] leaves the variable out instead of sending null.
+  ///
+  /// The document stays the same. The server then uses the default value, or
+  /// treats the argument as not given, which is not the same as null in most
+  /// updates: null clears a field, and no value leaves it alone.
+  final bool omitWhenNull;
 
   /// Whether [value] is written into the document instead of sent as a
   /// variable.
@@ -50,6 +56,7 @@ class QueryParameter<T> {
     this.type,
     this.isRequired = false,
     this.defaultValue,
+    this.omitWhenNull = false,
   }) : isLiteral = false;
 
   /// Creates an argument whose [value] is written into the document.
@@ -75,6 +82,7 @@ class QueryParameter<T> {
         type = null,
         isRequired = false,
         defaultValue = null,
+        omitWhenNull = false,
         isLiteral = true;
 
   /// Creates a map entry representation of this parameter.
@@ -120,31 +128,18 @@ class QueryParameter<T> {
       validateGraphQLName(argumentName, 'argument name');
     }
 
-    final type = this.type;
-    if (type == null || type.trim().isEmpty) {
-      if (requireType) _throwMissingType();
-      if (type != null) {
-        throw ArgumentError.value(
-          type,
-          'type',
-          'GraphQL variable type cannot be empty.',
-        );
-      }
+    final variableType = _definitionType;
+    if (variableType != null) {
+      validateGraphQLType(variableType, 'type of $name');
+    } else if (requireType) {
+      _throwMissingType();
+    } else if (type != null) {
+      fail('The type of "$name" is empty.');
     }
 
-    final variableType = _definitionType;
-    if (variableType != null) validateGraphQLType(variableType, 'type');
     final defaultValue = this.defaultValue;
     if (defaultValue != null) {
-      if (defaultValue.trim().isEmpty) {
-        throw ArgumentError.value(
-          defaultValue,
-          'defaultValue',
-          'GraphQL variable default value cannot be empty.',
-        );
-      }
-
-      validateDefaultValue(defaultValue, variableType, 'defaultValue of $name');
+      readDefaultValue(defaultValue, name, variableType);
     }
   }
 

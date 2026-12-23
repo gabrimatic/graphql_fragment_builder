@@ -19,7 +19,8 @@ class GraphQLEnum {
     validateGraphQLName(name, 'enum value');
 
     if (name == 'true' || name == 'false' || name == 'null') {
-      throw ArgumentError.value(name, 'enum value', 'Is a reserved word.');
+      fail(
+          '"$name" cannot be an enum value, because GraphQL reserves the word.');
     }
 
     return name;

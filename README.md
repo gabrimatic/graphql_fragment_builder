@@ -16,7 +16,7 @@ Add the package:
 
 ```yaml
 dependencies:
-  graphql_fragment_builder: ^1.3.0
+  graphql_fragment_builder: ^1.4.0
 ```
 
 Describe a query and send it:
@@ -55,9 +55,11 @@ const query = GraphQLQueryBuilder(
 final response = await http.post(
   Uri.parse('https://example.com/graphql'),
   headers: {'Content-Type': 'application/json'},
-  body: jsonEncode(query),
+  body: jsonEncode(query.toJson()),
 );
 ```
+
+Write `query.toJson()`, not only `jsonEncode(query)`. Both give the same text, but `jsonEncode` replaces every error with "Converting object to an encodable object failed".
 
 `query.buildDocument()` is this document:
 
@@ -91,10 +93,11 @@ fragment BookFields on Book {
 
 | Member | Output | Use it when |
 | --- | --- | --- |
-| `toJson()` | The request body, called by `jsonEncode` | You send the request with an HTTP client |
+| `toJson()` | The request body: document, variables, and operation name | You send the request with an HTTP client |
 | `buildDocument()` | A full `query`, `mutation`, or `subscription` document | Your GraphQL client takes a document |
 | `buildCompactDocument()` | The same document without extra whitespace | You send it in a URL or store it |
-| `variables` | The values as you gave them | Your GraphQL client takes them separately |
+| `jsonVariables` | The variables, ready for `jsonEncode` | Your GraphQL client takes document and variables separately |
+| `variables` | The variables as you gave them | Your GraphQL client converts values itself or uploads files |
 | `buildQuery()` | One root field selection, on `GraphQLQueryBuilder` only | Your client writes the operation around it |
 
 ## Operations
@@ -125,14 +128,15 @@ final mutation = GraphQLQueryBuilder(
   operationName: 'UpdateBook',
   parameters: [
     const QueryParameter('id', 'book-1', type: 'ID', isRequired: true),
-    // Left out completely when there is no new title.
-    if (newTitle != null) QueryParameter('title', newTitle, type: 'String'),
+    QueryParameter('title', newTitle, type: 'String', omitWhenNull: true),
   ],
   fragments: const [
     QuerySelection(name: 'book', fields: ['id', 'title']),
   ],
 );
 ```
+
+A subscription has exactly one root field. `include` and `skip` are refused on it, as the current specification says, although graphql-js 16 still accepts them there.
 
 ## Arguments
 
@@ -145,6 +149,8 @@ QueryParameter('reviewLimit', 3, argumentName: 'limit', type: 'Int') // limit: $
 ```
 
 A full document needs the `type` of every variable. You can use one variable in several places, as long as value and type are the same everywhere.
+
+A null value is sent as null. With `omitWhenNull: true` it is not sent at all, and the document stays the same. The server then uses the default value, or treats the argument as not given. In most updates, null clears a field and no value leaves it alone.
 
 **Literals** are written into the document. Text is escaped, a map is an input object, and a variable can stand anywhere inside:
 
@@ -160,9 +166,9 @@ QueryParameter.literal('where', {
 where: {status: ACTIVE, tags: ["new", "dart"], authorId: $authorId}
 ```
 
-Literals and `toJson()` accept null, `bool`, numbers, `String`, `DateTime` (sent as ISO 8601 in UTC), Dart enum values (sent by name), `GraphQLEnum`, lists, sets, maps, and objects with a `toJson()`. `variables` leaves your values untouched, for clients that do their own conversion or file uploads.
+Literals, `jsonVariables`, and `toJson()` accept null, `bool`, numbers, `String`, `DateTime` (sent as ISO 8601 in UTC), Dart enum values (sent by name), `GraphQLEnum`, lists, sets, maps, and objects with a `toJson()`.
 
-`defaultValue` is GraphQL source, so text needs its own quotes: `defaultValue: '"dart"'`. A server uses it only when the variable is not sent. This package always sends the value, also when it is null.
+`defaultValue` is GraphQL source, so text needs its own quotes: `defaultValue: '"dart"'`. A server uses it only when the variable is not sent, so combine it with `omitWhenNull`.
 
 ## Selection Sets
 
@@ -223,22 +229,30 @@ class BookDetailsFragment extends QueryFragment with SimpleQueryFragment {
 }
 ```
 
-Or extend `QueryFragment` and return the GraphQL source yourself. List its variables in `referencedParameters`.
+Or extend `QueryFragment` and return the GraphQL source yourself. List the variables it uses in `referencedParameters`.
 
 ## Validation
 
-The document is read back and checked before you get it. It fails early for everything that a server refuses and that is visible without the schema:
+`buildDocument()`, `buildCompactDocument()`, and `toJson()` check the document before they return it. They refuse:
 
 - Names, types, and default values that are not valid GraphQL, and default values that do not fit `Int`, `Float`, `String`, `Boolean`, or `ID`
+- Selections without a field
 - Fragments that are missing, contain themselves, or share a name with a different one
-- Arguments given twice, and different fields or arguments under one response name
-- Variables without a type, with conflicting values, or without a definition
+- Arguments given twice, and two different fields or different arguments under one response name
+- Variables without a type, with two different values, or used in your own fragment without being listed
 - Subscriptions with more than one root field
 - Broken syntax in your own fragments
 
-These throw an `ArgumentError` that names the problem. A variable without a type throws a `StateError`. `toJson()` also throws an `ArgumentError` for values that JSON cannot carry and for a required variable that is null.
+The errors say what is wrong and where:
 
-Whether a field or type exists, and conflicts that depend on the type of a field, are for the server to say.
+```text
+"booksByAuthor.name" stands for both "title" and "subtitle". Give one of them another alias.
+The custom fragment at "booksByAuthor.reviews" is not valid GraphQL: expected a name, found "}" at line 2, column 5.
+```
+
+A variable without a type throws a `StateError`, everything else an `ArgumentError`. `jsonVariables` and `toJson()` also refuse values that JSON cannot carry and a required variable that is null.
+
+The rest needs the schema and is for the server to say: whether a field, type, or argument exists, whether a value fits your own types, and conflicts that depend on the type of a field.
 
 ## Development
 

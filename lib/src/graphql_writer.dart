@@ -1,11 +1,11 @@
 import 'graphql_parser.dart';
 
-final _name = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*$');
-final _simpleType = RegExp(r'^[_A-Za-z][_0-9A-Za-z]*!?$');
+/// Throws the [message] of a problem that is not about one single value.
+Never fail(String message) => throw ArgumentError(message);
 
 void validateGraphQLName(String value, String label) {
-  if (!_name.hasMatch(value)) {
-    throw ArgumentError.value(value, label, 'Must be a valid GraphQL name.');
+  if (!isGraphQLName(value)) {
+    throw ArgumentError.value(value, label, 'Must be a valid GraphQL name');
   }
 }
 
@@ -14,12 +14,13 @@ void validateFragmentName(String value, String label) {
   validateGraphQLName(value, label);
 
   if (value == 'on') {
-    throw ArgumentError.value(value, label, 'A fragment cannot be named "on".');
+    fail('A fragment cannot be named "on", because GraphQL reserves the word.');
   }
 }
 
 void validateGraphQLType(String value, String label) {
-  if (_simpleType.hasMatch(value)) return;
+  final end = value.length - (value.endsWith('!') ? 1 : 0);
+  if (isGraphQLName(value.substring(0, end))) return;
 
   try {
     // Written out again, a type with whitespace or a comment differs.
@@ -31,34 +32,29 @@ void validateGraphQLType(String value, String label) {
   throw ArgumentError.value(
     value,
     label,
-    'Must be a valid GraphQL type, such as String, ID!, or [String!]!.',
+    'Must be a valid GraphQL type, such as String, ID!, or [String!]!',
   );
 }
 
-/// Checks that [value] is GraphQL source that [type] accepts.
-void validateDefaultValue(String value, String? type, String label) {
-  final ValueNode node;
-  try {
-    node = GraphQLParser(value).readConstantValue();
-  } on FormatException catch (error) {
-    throw ArgumentError.value(
-      value,
-      label,
-      'Must be one GraphQL value, such as 10, "text", or ACTIVE. '
-      '${error.message}.',
-    );
-  }
+/// Returns [value], the default value of [variable], in one fixed spelling.
+///
+/// Throws an [ArgumentError] when it is not GraphQL or does not fit [type].
+String readDefaultValue(String value, String variable, [String? type]) {
+  final node = describeSyntaxError(
+    'The default value of "$variable"',
+    () => GraphQLParser(value).readConstantValue(),
+  );
 
   if (type != null && !_accepts(type, node)) {
     final isBareText = node.kind == ValueKind.enumValue &&
         const ['String', 'ID'].any(type.contains);
-    throw ArgumentError.value(
-      value,
-      label,
-      'Is not a value of the type $type.'
+    fail(
+      'The default value of "$variable" does not fit the type $type: $value.'
       '${isBareText ? ' Text needs quotes of its own: \'"$value"\'.' : ''}',
     );
   }
+
+  return node.source;
 }
 
 /// Whether [type] can take [value], as far as that is known without a schema.
@@ -81,13 +77,19 @@ bool _accepts(String type, ValueNode value) {
       value.kind == ValueKind.number && !value.source.contains(RegExp('[.eE]'));
 
   return switch (type) {
-    'Int' => isInteger,
+    'Int' => isInteger && _fitsInt(value.source),
     'Float' => value.kind == ValueKind.number,
     'String' => value.kind == ValueKind.string,
     'Boolean' => value.kind == ValueKind.boolean,
     'ID' => isInteger || value.kind == ValueKind.string,
     _ => true,
   };
+}
+
+/// GraphQL integers have 32 bits.
+bool _fitsInt(String source) {
+  final number = BigInt.parse(source);
+  return number.bitLength < 32;
 }
 
 String indentBlock(String value, String indent) => value

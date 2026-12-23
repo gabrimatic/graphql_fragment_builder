@@ -1,11 +1,14 @@
 import 'graphql_parser.dart';
+import 'graphql_writer.dart';
+
+export 'graphql_parser.dart' show Selection, SelectionSetNode;
 
 /// A fragment definition that an operation reaches.
 class FragmentNode {
   const FragmentNode(this.typeCondition, this.selections, this.spreads);
 
   final String typeCondition;
-  final List<Selection> selections;
+  final SelectionSetNode selections;
   final Set<String> spreads;
 }
 
@@ -17,7 +20,7 @@ typedef _Scope = ({Object type, Object? outer});
 
 typedef _FieldUse = ({FieldNode field, _Scope scope});
 
-typedef _SelectionSet = ({List<Selection> selections, _Scope scope});
+typedef _ScopedSet = ({SelectionSetNode set, _Scope scope});
 
 /// The rules of the GraphQL specification that need the whole operation but no
 /// schema: fragment cycles, field merging, and the root of a subscription.
@@ -26,18 +29,21 @@ class SelectionRules {
 
   final Map<String, FragmentNode> _fragments;
 
+  /// The response names down to the selection set that is being checked.
+  final _path = <String>[];
+
   /// A number for every selection set, to name the combinations below.
-  final _ids = Map<List<Selection>, int>.identity();
+  final _ids = Map<SelectionSetNode, int>.identity();
 
   /// The combinations of selection sets that were already checked. Fragments
   /// that spread each other would otherwise repeat the same work without end.
   final _checked = <String>{};
 
-  void check(List<Selection> root, {required bool isSubscription}) {
-    _checkCycles();
+  void check(SelectionSetNode root, {required bool isSubscription}) {
+    if (_fragments.isNotEmpty) _checkCycles();
     if (isSubscription) _checkSubscriptionRoot(root);
 
-    _checkMerging({(selections: root, scope: _newScope())});
+    _checkAlone(root);
   }
 
   _Scope _newScope([Object? outer]) => (type: Object(), outer: outer);
@@ -52,11 +58,7 @@ class SelectionRules {
 
       if (path.contains(name)) {
         final cycle = [...path.skip(path.indexOf(name)), name].join(' > ');
-        throw ArgumentError.value(
-          cycle,
-          'fragmentDefinitions',
-          'A fragment cannot contain itself.',
-        );
+        fail('The fragment "$name" contains itself: $cycle.');
       }
 
       path.add(name);
@@ -69,45 +71,68 @@ class SelectionRules {
   }
 
   /// Section 5.2.4.1: a subscription has one root field, always.
-  void _checkSubscriptionRoot(List<Selection> root) {
+  void _checkSubscriptionRoot(SelectionSetNode root) {
     final fields = <String, List<_FieldUse>>{};
-    _collect((selections: root, scope: _newScope()), fields, {}, (selection) {
-      for (final directive in const ['include', 'skip']) {
-        if (selection.directives.contains(directive)) {
-          throw ArgumentError.value(
-            '@$directive',
-            'subscription',
-            'Is not allowed at the root of a subscription.',
-          );
-        }
+    _collect((set: root, scope: _newScope()), fields, {}, (selection) {
+      final condition = selection.condition;
+      if (condition != null) {
+        fail(
+          '@$condition is not allowed on the root field of a subscription, '
+          'because a subscription always needs its one field.',
+        );
       }
     });
 
     if (fields.length > 1) {
-      throw ArgumentError.value(
-        fields.keys.join(', '),
-        'subscription',
-        'A subscription must have exactly one root field.',
-      );
+      final names = fields.keys.map((name) => '"$name"').join(', ');
+      fail('A subscription has exactly one root field, but this has $names.');
     }
 
     final name = fields.values.firstOrNull?.first.field.name;
     if (name != null && name.startsWith('__')) {
-      throw ArgumentError.value(
-        name,
-        'subscription',
-        'Cannot be the root field of a subscription.',
-      );
+      fail('"$name" cannot be the root field of a subscription.');
     }
   }
 
   /// Section 5.3.2: fields that end up under one response name have to be the
   /// same field with the same arguments.
-  void _checkMerging(Set<_SelectionSet> sets) {
+  void _checkAlone(SelectionSetNode set) {
+    if (_hasNothingToMerge(set)) {
+      for (final selection in set.selections) {
+        final field = selection as FieldNode;
+        final inner = field.selections;
+        if (inner == null) continue;
+
+        _path.add(field.responseName);
+        _checkAlone(inner);
+        _path.removeLast();
+      }
+    } else {
+      _checkTogether({(set: set, scope: _newScope())});
+    }
+  }
+
+  /// Whether [set] has only fields, and each of them once.
+  ///
+  /// That is true for most sets, and it makes the search below unnecessary.
+  bool _hasNothingToMerge(SelectionSetNode set) {
+    final SelectionSetNode(:fields, :selections) = set;
+    for (final selection in selections) {
+      if (selection is! FieldNode) return false;
+    }
+    if (fields.length + selections.length < 2) return true;
+
+    final names = <String>{};
+    return fields.every(names.add) &&
+        selections
+            .every((field) => names.add((field as FieldNode).responseName));
+  }
+
+  void _checkTogether(Set<_ScopedSet> sets) {
     // Whether a set is the wide or the narrow one is all that its scope adds.
     final keys = [
-      for (final (:selections, :scope) in sets)
-        '${_ids[selections] ??= _ids.length}${scope.outer == null ? '' : 'n'}',
+      for (final (:set, :scope) in sets)
+        '${_ids[set] ??= _ids.length}${scope.outer == null ? '' : 'n'}',
     ]..sort();
     if (!_checked.add(keys.join(' '))) return;
 
@@ -117,24 +142,37 @@ class SelectionRules {
       _collect(set, fields, visited);
     }
 
-    for (final uses in fields.values) {
-      for (var i = 0; i < uses.length; i++) {
-        for (var j = i + 1; j < uses.length; j++) {
-          _compare(uses[i], uses[j]);
+    fields.forEach((name, uses) {
+      final first = uses.first.field.selections;
+      if (uses.length == 1 && first == null) return;
+
+      _path.add(name);
+      if (uses.length == 1) {
+        _checkAlone(first!);
+      } else {
+        for (var i = 0; i < uses.length; i++) {
+          for (var j = i + 1; j < uses.length; j++) {
+            _compare(uses[i], uses[j]);
+          }
         }
+        _checkInner(uses);
       }
-      _checkChildren(uses);
-    }
+      _path.removeLast();
+    });
   }
 
-  /// Adds the fields of [set] by response name, looking into its fragments.
+  /// Adds the fields of [scoped] by response name, looking into its fragments.
   void _collect(
-    _SelectionSet set,
+    _ScopedSet scoped,
     Map<String, List<_FieldUse>> into,
     Set<(String, _Scope)> visited, [
     void Function(Selection)? onSelection,
   ]) {
-    final scope = set.scope;
+    final (:set, :scope) = scoped;
+
+    for (final name in set.fields) {
+      (into[name] ??= []).add((field: FieldNode(name, name), scope: scope));
+    }
 
     for (final selection in set.selections) {
       onSelection?.call(selection);
@@ -146,12 +184,7 @@ class SelectionRules {
         case InlineNode(:final typeCondition, :final selections):
           final inner =
               typeCondition == null ? scope : _narrow(scope, typeCondition);
-          _collect(
-            (selections: selections, scope: inner),
-            into,
-            visited,
-            onSelection,
-          );
+          _collect((set: selections, scope: inner), into, visited, onSelection);
         case SpreadNode(:final name):
           final fragment = _fragments[name];
           if (fragment == null) continue;
@@ -159,7 +192,7 @@ class SelectionRules {
           final inner = _narrow(scope, fragment.typeCondition);
           if (visited.add((name, inner))) {
             _collect(
-              (selections: fragment.selections, scope: inner),
+              (set: fragment.selections, scope: inner),
               into,
               visited,
               onSelection,
@@ -182,50 +215,45 @@ class SelectionRules {
 
   void _compare(_FieldUse a, _FieldUse b) {
     final (first, second) = (a.field, b.field);
-    final responseName = first.responseName;
 
     if ((first.selections == null) != (second.selections == null)) {
-      throw ArgumentError.value(
-        responseName,
-        'selections',
-        'Is selected both with and without fields of its own. '
-            'Give one of them an alias.',
+      fail(
+        '$_place is selected with fields of its own in one place and without '
+        'them in another.',
       );
     }
 
     if (!_meet(a.scope, b.scope)) return;
 
     if (first.name != second.name) {
-      throw ArgumentError.value(
-        responseName,
-        'selections',
-        'Stands for both "${first.name}" and "${second.name}". '
-            'Give one of them another alias.',
+      fail(
+        '$_place stands for both "${first.name}" and "${second.name}". '
+        'Give one of them another alias.',
       );
     }
 
-    final sameArguments = first.arguments.length == second.arguments.length &&
-        first.arguments.entries.every(
-          (argument) => second.arguments[argument.key] == argument.value,
-        );
-    if (!sameArguments) {
-      throw ArgumentError.value(
-        responseName,
-        'selections',
-        'Is selected twice with different arguments. '
-            'Give one of them an alias.',
+    if (first.argumentsSource == second.argumentsSource) return;
+
+    final (arguments, others) = (first.arguments, second.arguments);
+    if (arguments.length != others.length ||
+        arguments.entries.any((entry) => others[entry.key] != entry.value)) {
+      String show(String source) => source.isEmpty ? 'none' : source;
+      fail(
+        '$_place is selected twice with different arguments, '
+        '${show(first.argumentsSource)} and ${show(second.argumentsSource)}. '
+        'Give one of them another alias.',
       );
     }
   }
 
+  String get _place => '"${_path.join('.')}"';
+
   /// Checks the selection sets under one response name against each other.
-  void _checkChildren(List<_FieldUse> uses) {
-    final byScope = <_Scope, Set<List<Selection>>>{};
+  void _checkInner(List<_FieldUse> uses) {
+    final byScope = <_Scope, Set<SelectionSetNode>>{};
     for (final (:field, :scope) in uses) {
-      final selections = field.selections;
-      if (selections != null) {
-        (byScope[scope] ??= Set.identity()).add(selections);
-      }
+      final set = field.selections;
+      if (set != null) (byScope[scope] ??= Set.identity()).add(set);
     }
 
     final scopes = byScope.keys.toList();
@@ -249,16 +277,16 @@ class SelectionRules {
             : a.outer == b.type
                 ? (narrow, wide)
                 : (wide, narrow);
-        _checkMerging({
-          for (final set in byScope[a]!) (selections: set, scope: first),
-          for (final set in byScope[b]!) (selections: set, scope: second),
+        _checkTogether({
+          for (final set in byScope[a]!) (set: set, scope: first),
+          for (final set in byScope[b]!) (set: set, scope: second),
         });
       }
 
       if (isAlone) {
         final scope = _newScope();
-        _checkMerging({
-          for (final set in byScope[a]!) (selections: set, scope: scope),
+        _checkTogether({
+          for (final set in byScope[a]!) (set: set, scope: scope),
         });
       }
     }
